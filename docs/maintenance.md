@@ -99,7 +99,7 @@ fail again with "Unsupported data format/bitsPerSample";
 
 ### `maplibre-gl`
 
-MapLibre is pinned to an exact version (6.19.0, style spec 26.9.0, both also
+MapLibre is pinned to an exact version (6.20.0, style spec 26.11.0, both also
 in the root `overrides`). Dependabot does not move the overrides, so a bump PR
 that leaves them behind nests a second `maplibre-gl` and fails the build with
 `... is not assignable to parameter of type 'IControl'`; move all of them
@@ -200,7 +200,7 @@ together.
 
 ### `mapbox-gl`
 
-Mapbox is pinned to an exact version (3.35.2, checked against Mapbox Standard
+Mapbox is pinned to an exact version (3.36.0, checked against Mapbox Standard
 with a valid access token). Keep the npm version, CDN version, and integrity
 hashes together, and repeat the `e2e/mapbox-*.spec.ts` run with `MAPBOX_TOKEN`
 set before taking the next upgrade.
@@ -837,7 +837,11 @@ change here. On a bump of any of the three packages, run
 `tests/datum-shift.test.ts`; it checks the British National Grid against a
 PROJ-computed point. Every entry in the table was checked against PROJ's best
 transformation for that code (within 2 m; 15 m for the NAD27 mean). Re-check
-any entry you add the same way.
+any entry you add the same way. S-JTSK (EPSG:4156, 5514) spans Czechia and
+Slovakia, which have different 1 m operations, and a proj4 definition holds one
+shift: it uses Czechia's EPSG:5239, which is within 3 m of Slovakia's EPSG:4836
+at the Slovak points checked (Bratislava, Zilina, Kosice, Humenne; the test
+asserts Kosice).
 
 One definition is replaced whole, not only shifted: EPSG:31300 (Belge Lambert
 72) uses Lambert Conic Conformal (2SP Belgium), which proj4 lacks and the tables
