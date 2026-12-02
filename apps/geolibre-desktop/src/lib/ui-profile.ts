@@ -401,6 +401,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     tier: "intermediate",
   },
   {
+    id: "project.exportFeatureImages",
+    menuId: "project",
+    labelKey: "toolbar.item.exportFeatureImagesEllipsis",
+    tier: "intermediate",
+  },
+  {
     id: "project.collaborate",
     menuId: "project",
     labelKey: "toolbar.item.collaborateEllipsis",
@@ -507,6 +513,12 @@ export const MENU_ITEM_CATALOG: readonly MenuItemCatalogEntry[] = [
     id: "view.colorVision",
     menuId: "view",
     labelKey: "toolbar.item.colorVisionPreview",
+    tier: "intermediate",
+  },
+  {
+    id: "view.offscreenFeatureArrows",
+    menuId: "view",
+    labelKey: "toolbar.item.offscreenFeatureArrows",
     tier: "intermediate",
   },
   {

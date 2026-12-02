@@ -5,6 +5,8 @@ import { normalizeCesiumBasemap } from "./cesium-imagery";
 import { parseCesiumIonAssetId } from "./cesium-ion";
 import { redactUrlCredentials } from "./credentials";
 import { isFetchedGeoJson } from "./remote-geojson";
+import { materializeLayerGeoJson } from "./vector-dataset-store";
+import { normalizeAppParameters, normalizeLayerDerivation } from "./reactive-dataflow";
 import { normalizeStoryChapterDurationSeconds } from "./storymap-duration";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -20,6 +22,7 @@ import {
   MAX_MAP_GRID_DIM,
   MIN_DASHBOARD_COLUMNS,
   PROJECT_VERSION,
+  type AppParameter,
   type DashboardWidget,
   type ProjectBookmark,
   type ProjectBookmarkGroup,
@@ -390,25 +393,32 @@ function* serializeProjectWithLayerCacheSteps(
   cache: ProjectLayerSerializationCache,
 ): Generator<void, string, void> {
   if (layerSources.length !== project.layers.length) return serializeProject(project);
-  const layers = project.layers.map(portableLayer);
   // Presets are keyed by layer object, so a record listed twice would get one
   // index's text in both places. The store never does that; bypass if it does.
-  if (new Set(layers).size !== layers.length) return serializeProject(project);
+  if (new Set(project.layers).size !== project.layers.length) return serializeProject(project);
+  const layers: GeoLibreLayer[] = new Array(project.layers.length);
   const presets = new Map<object, string>();
-  for (let index = 0; index < layers.length; index += 1) {
-    const layer = layers[index];
+  for (let index = 0; index < project.layers.length; index += 1) {
+    const rawLayer = project.layers[index];
     const source = layerSources[index];
     const cached = cache.get(source);
     // The layer is serialized under its array index as the key (a `toJSON`
     // hook would see it), so text is reused only at the index it was built for.
+    // Check the cache BEFORE calling `portableLayer` so cache hits on
+    // out-of-store dataset-backed layers never materialize GeoJSON.
     let text = cached?.index === index ? cached.text : undefined;
-    if (text === undefined) {
+    if (text !== undefined) {
+      layers[index] = rawLayer;
+      presets.set(rawLayer, text);
+    } else {
+      const portable = portableLayer(rawLayer);
+      layers[index] = portable;
       // Depth 2: the root object is depth 0 and its `layers` array depth 1.
-      text = serializeProjectValue(layer, 2, String(index), new Set()) ?? "null";
+      text = serializeProjectValue(portable, 2, String(index), new Set()) ?? "null";
       cache.set(source, { index, text });
+      presets.set(portable, text);
       yield;
     }
-    presets.set(layer, text);
   }
   return serializeProjectValue({ ...project, layers }, 0, "", new Set(), presets) ?? "null";
 }
@@ -493,6 +503,7 @@ export function parseProject(json: string): GeoLibreProject {
     processingHistory: normalizeProcessingHistory(data.processingHistory) ?? undefined,
     obia: normalizeObiaWorkbench(data.obia) ?? undefined,
     widgets: normalizeWidgets(data.widgets) ?? undefined,
+    appParameters: normalizeAppParameters(data.appParameters) ?? undefined,
     ...bookmarkFields(data.bookmarks, data.bookmarkGroups),
     ...(data.dashboardColumns === undefined
       ? {}
@@ -1675,6 +1686,15 @@ function normalizeProjectPreferences(preferences: unknown): ProjectPreferences {
         (map as Partial<ProjectPreferences["map"]>).zoomToNewLayers,
         DEFAULT_PROJECT_PREFERENCES.map.zoomToNewLayers,
       ),
+      // Older projects omit this field and keep off-screen feature arrows off (#3456).
+      offscreenFeatureArrows: normalizeBoolean(
+        (map as Partial<ProjectPreferences["map"]>).offscreenFeatureArrows,
+        DEFAULT_PROJECT_PREFERENCES.map.offscreenFeatureArrows,
+      ),
+      offscreenFeatureRelationField:
+        normalizeString(
+          (map as Partial<ProjectPreferences["map"]>).offscreenFeatureRelationField,
+        ).trim() || undefined,
     },
     environmentVariables: Array.isArray(candidate.environmentVariables)
       ? candidate.environmentVariables
@@ -1973,9 +1993,16 @@ function withoutZarrHeaders(layer: GeoLibreLayer): GeoLibreLayer {
 }
 
 function withoutRuntimeGeoArrow(layer: GeoLibreLayer): GeoLibreLayer {
-  if (layer.geoarrow === undefined) return layer;
-  const { geoarrow: _geoarrow, ...rest } = layer;
-  return rest;
+  if (layer.geoarrow === undefined && layer.datasetId === undefined) return layer;
+  const skipMaterialize =
+    layer.geojson !== undefined ||
+    layer.metadata.localFileReloadable === true ||
+    layer.metadata.transientGeojson === true ||
+    (layer.metadata.externalNativeLayer === true &&
+      (hasRestorableSourceUrl(layer) || layer.metadata.sourceKind === "maplibre-gl-vector"));
+  const materialized = skipMaterialize ? layer.geojson : materializeLayerGeoJson(layer);
+  const { geoarrow: _geoarrow, datasetId: _datasetId, ...rest } = layer;
+  return materialized && rest.geojson === undefined ? { ...rest, geojson: materialized } : rest;
 }
 
 /**
@@ -2062,7 +2089,9 @@ function normalizeLayer(layer: GeoLibreLayer): GeoLibreLayer {
     savedView: rawSavedView,
     filterExpression: rawFilterExpression,
     descriptiveMetadata: rawDescriptiveMetadata,
+    derivation: rawDerivation,
     geoarrow: _rawGeoarrow,
+    datasetId: _rawDatasetId,
     ...rest
   } = layer;
   const capabilities = normalizeLayerCapabilities(rawCapabilities);
@@ -2072,6 +2101,7 @@ function normalizeLayer(layer: GeoLibreLayer): GeoLibreLayer {
   // Same split for the user-authored catalog metadata: a block that cleans to
   // nothing (every field blank) is dropped rather than round-tripped.
   const descriptiveMetadata = normalizeLayerDescriptiveMetadata(rawDescriptiveMetadata);
+  const derivation = normalizeLayerDerivation(rawDerivation);
   const filterExpression =
     Array.isArray(rawFilterExpression) &&
     rawFilterExpression.length > 0 &&
@@ -2105,6 +2135,7 @@ function normalizeLayer(layer: GeoLibreLayer): GeoLibreLayer {
     ...(savedView ? { savedView } : {}),
     ...(filterExpression ? { filterExpression } : {}),
     ...(descriptiveMetadata ? { descriptiveMetadata } : {}),
+    ...(derivation ? { derivation } : {}),
   };
 }
 
@@ -2221,6 +2252,7 @@ export function projectFromStore(state: {
   processingHistory?: ProcessingRun[] | null;
   obia?: Record<string, unknown> | null;
   widgets?: DashboardWidget[] | null;
+  appParameters?: AppParameter[] | null;
   bookmarks?: ProjectBookmark[] | null;
   bookmarkGroups?: ProjectBookmarkGroup[] | null;
   dashboardColumns?: number;
@@ -2250,6 +2282,7 @@ export function projectFromStore(state: {
   const processingHistory = normalizeProcessingHistory(state.processingHistory);
   const obia = normalizeObiaWorkbench(state.obia);
   const widgets = normalizeWidgets(state.widgets);
+  const appParameters = normalizeAppParameters(state.appParameters);
   const comments = normalizeProjectComments(state.comments);
   const interaction = normalizeProjectInteraction(state.interaction);
   // Persist a non-default column count only; a default-layout dashboard (or a
@@ -2300,6 +2333,7 @@ export function projectFromStore(state: {
     ...(processingHistory ? { processingHistory } : {}),
     ...(obia ? { obia } : {}),
     ...(widgets ? { widgets } : {}),
+    ...(appParameters ? { appParameters } : {}),
     ...bookmarkFields(state.bookmarks, state.bookmarkGroups),
     ...(dashboardColumns !== DEFAULT_DASHBOARD_COLUMNS ? { dashboardColumns } : {}),
     ...(persistGrid
@@ -2648,6 +2682,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
   processingHistory: ProcessingRun[];
   obiaWorkbench: Record<string, unknown> | null;
   widgets: DashboardWidget[];
+  appParameters: AppParameter[];
   bookmarks: ProjectBookmark[];
   bookmarkGroups: ProjectBookmarkGroup[];
   dashboardColumns: number;
@@ -2766,6 +2801,7 @@ export function applyProjectToStore(project: GeoLibreProject): {
     processingHistory: normalizeProcessingHistory(project.processingHistory) ?? [],
     obiaWorkbench: normalizeObiaWorkbench(project.obia),
     widgets: scrubbedWidgets,
+    appParameters: normalizeAppParameters(project.appParameters) ?? [],
     bookmarkGroups,
     bookmarks: normalizeBookmarks(project.bookmarks, bookmarkGroups),
     dashboardColumns: normalizeDashboardColumns(project.dashboardColumns),

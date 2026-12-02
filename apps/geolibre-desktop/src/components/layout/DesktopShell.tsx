@@ -56,6 +56,7 @@ import {
   useReplaceStylePanelId,
 } from "../../hooks/useRightPanels";
 import { BoundsRestrictionIndicator } from "./BoundsRestrictionIndicator";
+import { OffscreenFeatureArrows } from "../map/OffscreenFeatureArrows";
 import { CollaborationStatusBadge } from "./CollaborationStatusBadge";
 import { CollaborateDialog } from "./CollaborateDialog";
 import { useCollaboration } from "../../hooks/useCollaboration";
@@ -162,6 +163,7 @@ import { useRightPanelHost } from "../../hooks/desktop-shell/useRightPanelHost";
 import { useTileProtocols } from "../../hooks/desktop-shell/useTileProtocols";
 import { useTranslatedPluginLabels } from "../../hooks/desktop-shell/useTranslatedPluginLabels";
 import { useViewerPluginGuard } from "../../hooks/desktop-shell/useViewerPluginGuard";
+import { useReactiveDataflow } from "../../hooks/desktop-shell/useReactiveDataflow";
 
 interface DesktopShellProps {
   layoutOptions: LayoutOptions;
@@ -194,6 +196,7 @@ export function DesktopShell({
   const mapControllerRef = useRef<MapEngine | null>(null);
 
   useDataUrlFit(dataUrlLoadState, mapControllerRef);
+  useReactiveDataflow(mapControllerRef);
 
   const projectHistory = useProjectHistory(mapControllerRef);
   const [projectHistoryOpen, setProjectHistoryOpen] = useState(false);
@@ -844,6 +847,10 @@ export function DesktopShell({
                     mapReadyGeneration={mapReadyGeneration}
                   />
                   <BoundsRestrictionIndicator />
+                  <OffscreenFeatureArrows
+                    mapControllerRef={mapControllerRef}
+                    mapReadyGeneration={mapReadyGeneration}
+                  />
                   <QuickAnalysisBanner />
                   <NetcdfProfileWindow />
                   <AlongTrackProfileWindow mapControllerRef={mapControllerRef} />

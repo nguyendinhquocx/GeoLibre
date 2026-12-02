@@ -1,5 +1,7 @@
 import {
-  geojsonHasZCoordinates,
+  layerHasZCoordinates,
+  materializeLayerGeoJson,
+  resolveLayerGeoArrow,
   shouldUseTiledRendering,
   styleValue,
   type GeoLibreLayer,
@@ -112,8 +114,9 @@ export function syncLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
   // layer-sync nothing to add. An unknown type is not drawn either.
   if (!hasLayerKindSupport(MAPLIBRE_SUPPORTED_LAYER_KINDS, kind, "native")) return;
   switch (kind) {
-    case "geojson":
-      if (!layer.geojson) return;
+    case "geojson": {
+      const geoarrow = resolveLayerGeoArrow(layer);
+      if (!layer.geojson && !geoarrow) return;
       // 3D Z-value rendering hands the layer to the shared deck.gl overlay
       // (deckgl-viz plugin), which honors coordinate Z values that MapLibre's
       // flat 2D layers ignore. Drop any MapLibre rendering so the layer is not
@@ -122,22 +125,27 @@ export function syncLayer(map: maplibregl.Map, layer: GeoLibreLayer, beforeId?: 
       // flag is set (e.g. a saved flag after a tool dropped the Z values), so
       // the flag never leaves a layer invisible; the Z scan is cached per
       // GeoJSON object.
-      if (
-        styleValue(layer.style, "elevation3dEnabled") === true &&
-        geojsonHasZCoordinates(layer.geojson)
-      ) {
+      if (styleValue(layer.style, "elevation3dEnabled") === true && layerHasZCoordinates(layer)) {
         removeLayerFromMap(map, layer.id, layer);
         return;
       }
-      // The tiled path cuts Web Mercator tiles on the main thread; in another
+      // The tiled path cuts Web Mercator tiles off the main thread; in another
       // map CRS only MapLibre's own GeoJSON source, which projects in the
       // workers, lands features in the right place.
-      if (shouldUseTiledRendering(layer.geoarrow ?? layer.geojson) && !getActiveMapCrs(map)) {
+      if (shouldUseTiledRendering(geoarrow ?? layer.geojson) && !getActiveMapCrs(map)) {
         syncGeoJsonVtLayer(map, layer, beforeId);
       } else {
-        syncGeoJsonLayer(map, layer, beforeId);
+        const materialized = layer.geojson ?? materializeLayerGeoJson(layer, { cache: true });
+        if (materialized) {
+          syncGeoJsonLayer(
+            map,
+            layer.geojson ? layer : { ...layer, geojson: materialized },
+            beforeId,
+          );
+        }
       }
       return;
+    }
     case "raster-tiles":
       syncRasterTileLayer(map, layer, beforeId);
       return;

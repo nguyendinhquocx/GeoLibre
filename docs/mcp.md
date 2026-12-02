@@ -120,39 +120,53 @@ into a virtualenv), give the interpreter instead:
 
 Call `show_map(path="city.geolibre.json")` after creating or changing a project.
 Clients supporting [MCP Apps](https://apps.extensions.modelcontextprotocol.io/)
-render an interactive, **read-only** map inline: saved camera, GeoLibre layer
-styling, pan/zoom, collapsible **Layers** and **Legend** panels (client-side
-visibility toggles, zoom-to-layer, saved legends and colorbars), and structured
-multi-feature click-to-identify popups. Other clients receive a text/structured
-summary without inlined feature data. Neither preview tool writes the project.
+render an interactive map inline: saved camera, GeoLibre layer
+styling, pan/zoom, collapsible **Layers**, **Bookmarks**, and **Legend** panels
+(visibility toggles, per-layer style editing, zoom-to-layer, saved bookmark
+jump-to views, saved legends and colorbars), configured map controls (scale bar,
+navigation and compass, globe toggle, fullscreen, and pointer coordinates
+readout), active geographic graticule gridlines, and structured multi-feature
+click-to-identify popups. Other clients receive a text/structured summary
+without inlined feature data. Opening a preview never writes the project;
+saving changes back to disk requires an explicit user action in the preview UI.
 
 The App uses the workspace `@geolibre/core` and `@geolibre/map/headless`
 renderer, not a hosted-viewer iframe. It draws MapLibre-native layers (inline
 GeoJSON, raster/WMS/WMTS/XYZ tiles, vector tiles, and image overlays), remote
-PMTiles archives (vector or raster), and Cloud Optimized GeoTIFFs. Both archive
-types are read by HTTP byte range through the same approval gate as tiles, so
-their server must support `Range` requests. Vector PMTiles layers without saved
-source-layer names discover them from the archive after approval. Discovery
-preserves the project and its layer order, and Identify uses the discovered
-layers. The preview accepts at most 1 MiB of compressed discovery metadata,
-128 source layers with names up to 256 characters, 4 MiB per fetched range,
-and 16 MiB per decoded block. Directories are limited to 65,536 entries and
-16 cached blocks per archive. Gzip decoding requires the browser DecompressionStream API;
-unsupported formats, missing metadata, conflicting names, and exceeded limits
-are reported explicitly. Closing or replacing the preview cancels its reads.
+GeoJSON URL layers, public non-credentialed ArcGIS REST services (MapServer,
+ImageServer, VectorTileServer, and bounded FeatureServer GeoJSON queries up to
+2,000 features), remote PMTiles archives (vector or raster), and Cloud Optimized
+GeoTIFFs. All remote JSON, tile, style, and byte-range reads go through the same
+origin approval gate and the Python server's 4 MiB per-resource limit. PMTiles
+and COG archives are read by HTTP byte range. For resources larger than 4 MiB,
+their server must support `Range` requests; smaller resources also load without
+`Range`, though each read downloads the whole resource. Vector PMTiles layers without saved source-layer names
+discover them from the archive after approval. Discovery preserves the project
+and its layer order, and Identify uses the discovered layers. The preview
+accepts at most 1 MiB of compressed discovery metadata, 128 source layers with
+names up to 256 characters, 4 MiB per fetched range, and 16 MiB per decoded
+block. Directories are limited to 65,536 entries and 16 cached blocks per
+archive. Gzip decoding requires the browser DecompressionStream API; unsupported
+formats, missing metadata, conflicting names, and exceeded limits are reported
+explicitly. Closing or replacing the preview cancels its reads.
 
-A COG is shown as one downsampled image (at most 1024 pixels on its longest
-side, read from the nearest overview) colored from its saved bands, rescale,
-and colormap; only EPSG:4326 and
-EPSG:3857 COGs are placed, and Identify does not apply to them. Everything
-else in the project is named in a status notice instead of silently missing:
-plugin-rendered layers (point clouds, 3D Tiles, COGs in other CRSs, ArcGIS,
-DuckDB, deck.gl), desktop-local sources (MBTiles, in-memory PMTiles extracts,
-`file:` paths), video overlays,
-Z-elevated GeoJSON, active plugins, map controls, additional map views,
-and a non-MapLibre primary renderer. Mapbox basemaps are blank because
-credentials are stripped. Configured popup image fields show their URL as text,
-because remote popup images would load outside the approval gate below.
+Active Graticule (`maplibre-gl-graticule`) overlays are generated with pure math
+as read-only GeoJSON meridians and parallels with zero external requests (UTM
+and MGRS graticule settings fall back to a geographic lat/lon grid in the
+preview). A COG is shown as one downsampled image (at most 1024 pixels on its
+longest side, read from the nearest overview) colored from its saved bands,
+rescale, and colormap; only EPSG:4326 and EPSG:3857 COGs are placed, and
+Identify does not apply to them. Everything else in the project is named in a
+status notice instead of silently missing: authenticated or portal-item ArcGIS
+services, raw LERC ArcGIS caches, unsupported ArcGIS service types (such as
+SceneServer), other plugin-rendered layers (point clouds, 3D Tiles, COGs in
+other CRSs, DuckDB, deck.gl), desktop-local sources (MBTiles, in-memory PMTiles
+extracts, `file:` paths), video overlays, Z-elevated GeoJSON, remaining
+unrendered active plugins, unrendered map controls (such as search, measure, or
+minimap), additional map views, and a non-MapLibre primary renderer. Mapbox
+basemaps are blank because credentials are stripped. Configured popup image
+fields show their URL as text, because remote popup images would load outside
+the approval gate below.
 
 The status bar shows loading progress, collapsible preview notes, and
 actionable recovery controls: a **Review connections** action to revisit
@@ -166,17 +180,68 @@ compact responsive drawers for narrow chat panes.
 
 The host must support App-to-server tool calls (`serverTools`): the preview
 loads the credential-redacted project through app-only `get_map_preview`, then
-uses app-only tools to approve origins, fetch resource bytes, and close the
-preview session. Do not call those tools directly; full feature data is not
-part of `show_map`'s model-visible result. Hosts without this capability show
-an explanation rather than receiving feature data through the summary.
+uses app-only tools to approve origins, fetch resource bytes, save explicit
+user changes, and close the preview session. Do not call those tools directly;
+full feature data is not part of `show_map`'s model-visible result. Hosts
+without this capability show an explanation rather than receiving feature data
+through the summary.
 
 App-only tool visibility requires a compliant host that honors
 `ui.visibility: ["app"]`. It is not server-side authentication: a client that
-ignores this metadata can expose the redacted project and approval/fetch tools
-to the model. The consent UI is therefore not an independent server-side
-security boundary. Grant, public-address, and resource-limit checks remain
-enforced by the server regardless of the caller.
+ignores this metadata can expose the redacted project, approval/fetch tools,
+and preview write-back tools to the model. The preview UI is therefore not an
+independent server-side security boundary. Session binding, workspace
+confinement, version checks, input bounds, grant checks, public-address checks,
+and resource limits remain enforced by the server regardless of the caller.
+
+### Deliberate authoring integration
+
+Preview exploration is local until the user explicitly chooses to persist a
+change or share context with the conversation:
+
+- **Session-bound write-backs**: `get_map_preview` binds each `previewId`
+  session to the resolved workspace `.geolibre.json` file and returns its
+  on-disk SHA-256 fingerprint (`projectVersion`). The app-only write-back tools
+  `save_map_preview_state` (camera `map_view` and per-layer `layer_visibility`)
+  and `apply_map_preview_style` (bounded layer `opacity` and canonical vector
+  style properties `fillColor`, `fillOpacity`, `strokeColor`, `strokeWidth`,
+  `strokeOpacity`, `circleRadius`) accept no `path` argument and operate
+  strictly on that session's bound file through `geolibre.authoring`.
+- **No auto-writes**: panning, zooming, toggling layer visibility, or adjusting
+  live style sliders never writes to disk automatically. Dirty camera or layer
+  visibility states enable an explicit **Save view** / **Save layers** / **Save
+  changes** button in the toolbar (and **Save visibility** in the Layers
+  drawer); each supported layer's expandable Style editor provides explicit
+  **Apply style** and **Reset** actions.
+- **Stale-project protection**: before saving, the server re-verifies the
+  active session and compares `expected_version` against the current on-disk
+  SHA-256 fingerprint under an in-process per-file write lock shared with the
+  MCP server's own project-editing tools, and re-checks the version right
+  before atomic replacement. If the file changed externally (for example, via
+  another MCP tool or GeoLibre Desktop), the write is refused with a structured
+  `STALE_PROJECT` conflict containing `currentVersion`, leaving the external
+  edit intact and showing a one-click **Reload project** recovery action in the
+  status bar. External processes such as GeoLibre Desktop do not share the MCP
+  server's in-process lock, so concurrent writes across separate processes are
+  guarded by optimistic SHA-256 version checks (last-writer-wins applies only
+  inside the narrow atomic-replace window).
+- **Credential preservation and redaction**: write-backs reload the project
+  from disk, mutate only the requested camera, visibility, or bounded style
+  fields, and save atomically via `authoring.save_project`. On-disk credentials
+  that were redacted in the preview payload are preserved on disk and remain
+  redacted in every tool response.
+- **Model-visible feature and state context**: inside the Feature Inspector
+  popup, supported hosts show **Share with AI** (calls
+  `app.updateModelContext`) and **Ask AI** (calls `app.updateModelContext` when
+  supported, then `app.sendMessage`). Shared feature payloads are deterministic,
+  bounded (at most 24 sorted properties, 200 characters per value, 4,000
+  characters total, representative coordinates and bounding box rounded to 6
+  decimal places instead of raw vertex arrays), and redacted (home directory
+  prefixes, credential-like URL parameters, feature attribute names matching
+  credential keywords such as `key`, `token`, `auth`, `sig`, or `pwd`, inline
+  tokens, and inline base64 images are conservatively scrubbed). After an explicit save or style apply, the preview also
+  updates model context when the host supports `updateModelContext`, degrading
+  silently on unsupported hosts.
 
 ### Network access
 

@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import {
   BLANK_BASEMAP,
   DEFAULT_BASEMAP,
+  getLayerFeatureCount,
   getPlanetaryBasemapById,
   getPlanetaryBasemapByStyleUrl,
   PLANET_SWITCHER_OPTIONS,
@@ -53,6 +54,7 @@ import { participantCanEditLayer } from "../../lib/collab-protocol";
 import type { CollaborationApi } from "../../hooks/useCollaboration";
 import { BasemapPickerDialog } from "./BasemapPickerDialog";
 import { LayerPanelPlaceSearch } from "./LayerPanelPlaceSearch";
+import { AppControlsPanel } from "./AppControlsPanel";
 import { useMapCapabilities } from "../../hooks/useMapCapabilities";
 import {
   ADD_DATA_DIALOG_SOURCES,
@@ -229,7 +231,7 @@ export function LayerPanel({
   const selectedFeatureCount = useAppStore((s) => s.selectedFeatureIds.length);
   // Select by Location needs a second layer to compare against (see EditMenu).
   const hasTwoSelectableLayers = useAppStore(
-    (s) => s.layers.filter((layer) => (layer.geojson?.features?.length ?? 0) > 0).length >= 2,
+    (s) => s.layers.filter((layer) => getLayerFeatureCount(layer) > 0).length >= 2,
   );
   const identifyLayerId = useAppStore((s) => s.identifyLayerId);
   const basemapVisible = useAppStore((s) => s.basemapVisible);
@@ -691,6 +693,11 @@ export function LayerPanel({
           />
         </div>
       </ScrollArea>
+      <AppControlsPanel
+        mapControllerRef={mapControllerRef}
+        editable
+        className="max-h-[min(22rem,42vh)] overflow-y-auto"
+      />
       <Separator />
       <LayerPanelPlaceSearch mapControllerRef={mapControllerRef} />
       <BasemapPickerDialog open={basemapPickerOpen} onOpenChange={setBasemapPickerOpen} />

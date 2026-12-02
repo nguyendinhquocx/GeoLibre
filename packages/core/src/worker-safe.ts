@@ -20,8 +20,14 @@ export { decodePolyline, decodePolylineDetailed, encodePolyline } from "./polyli
 export { horizontalBbox } from "./geojson-z";
 export {
   antimeridianAwareBbox,
+  contiguousCenterLongitude,
+  contiguousGeometryBounds,
   partLongitudeIntervals,
   shortestLongitudeExtent,
+  splitPolygonalAtAntimeridian,
+  unwrapPolygonal,
+  type ContiguousGeometryBounds,
+  type PlanarPolygonIntersectFn,
 } from "./antimeridian";
 export { layerJoinKey } from "./joins";
 export { compareSequenceValues } from "./sequence-order";
@@ -30,6 +36,13 @@ export type { GeoLibreProject } from "./types";
 export { parseProject } from "./project";
 export { diffProjects, type ProjectDiff } from "./project-diff";
 export * from "./geoarrow";
+export {
+  getLayerFeatureCount,
+  hasLayerVectorData,
+  materializeLayerGeoJson,
+  resolveLayerGeoArrow,
+} from "./vector-dataset-store";
+export * from "./reactive-dataflow";
 // The sun ephemeris the Sun control and the Building shadows raster tool
 // share (#3698). It has no store or DOM dependency.
 export {
