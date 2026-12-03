@@ -33,6 +33,7 @@ file contents do not change.
 | `basemapVisible`  | boolean | Whether the Background layer is visible                                                                      |
 | `basemapOpacity`  | number  | Background layer opacity from `0` to `1`                                                                     |
 | `blankBackgroundColor` | string \| null | Optional custom colour for the Blank background; `null` uses the theme default                       |
+| `basemapLabelLanguage` | string | Optional language of the basemap's place labels: `"style"` keeps the style's labels, or a BCP-47 tag such as `"it"`; omitted when it follows the interface language (`"auto"`) |
 | `layers`          | array   | Layer definitions (see below)                                                                                |
 | `selectedLayerId` | string \| null | Optional layer selected in the Layers panel when the project was saved; `null` restores no active layer    |
 | `layerGroups`     | array   | Optional Layers-panel folders (`id`, `name`, `parentId`, `collapsed`, `visible`, `opacity`); omitted when empty |
@@ -58,6 +59,11 @@ file contents do not change.
 | `comments`        | array   | Optional review comments anchored to map points or features, with replies                                    |
 | `interaction`     | object  | Optional startup Identify target and control visibility (see below); omitted by default                      |
 | `metadata`        | object  | Free-form project metadata                                                                                   |
+
+`basemapLabelLanguage` applies to vector basemaps drawn by MapLibre. Symbol
+layers whose label reads an OpenStreetMap name field (`name`, `name_en`,
+`name:latin`…) show the name in the chosen language (`name:<lang>` or
+`name_<lang>`) where the feature has one, and keep the style's label otherwise.
 
 Native offline basemaps can use `geolibre://offline-basemap/pkg-<id>/<flavor>`
 instead of a remote style URL. The native package catalog restores these
@@ -436,6 +442,25 @@ collaboration snapshots keep the reference the same way, and fetch the data
 again when they are restored. Share and the standalone HTML export, which must work on
 their own, embed the downloaded features. When a layer has both an inline
 `geojson` and a URL, the inline copy is drawn and the URL is not fetched.
+
+A layer can carry an optional `beforeId`: the id of a style layer to draw it
+below, intended for basemap style layers such as `"highway_minor"` to keep
+roads and labels above your data. When placing a GeoLibre layer, GeoLibre first
+looks for the lowest style layer in the map belonging to any GeoLibre layer
+above it in project order; if one exists, the layer is anchored directly
+beneath it and its own `beforeId` is ignored. Only when no layer above it has a
+style layer in the map (for example, the topmost layer, or a lower layer when
+every layer above it is an empty GeoJSON layer or deck.gl-only layer) does
+GeoLibre consult that layer's `beforeId`. In that case, if `beforeId` names an
+existing style layer in the current map style (other than the layer's own style
+layers), the layer is inserted beneath it; otherwise it is placed without an
+anchor at the top of the style (above the basemap). To slide the whole GeoLibre
+stack under a basemap layer reliably, set `beforeId` to a basemap layer id on
+the topmost layer that creates a style layer (or set the same basemap id on
+every layer; pointing `beforeId` at another GeoLibre layer's style layer is
+accepted by the low-level lookup in hand-authored projects, though the UI uses
+layer reordering for that and referencing a lower GeoLibre layer breaks project
+order).
 
 A layer can define an optional `capabilities` set (`query`, `create`, `update`,
 `delete`, `export`) to explicitly declare allowed user and session actions. Each
@@ -849,6 +874,7 @@ service.
 | `video`          | Supported for georeferenced video overlays                                                         |
 | `image`          | Supported for georeferenced image overlays (KML ground overlays, the Georeferencer, NetCDF grids)  |
 | `3d-tiles`       | Supported through the `maplibre-gl-3d-tiles` package; with `source.ionAssetId` and `metadata.sourceKind: "cesium-ion"`, a Cesium Ion tileset the 3D globe loads with the app's Ion token (3D only) |
+| `streaming`      | Live WebSocket, Server-Sent Events (SSE), MQTT, or OGC SensorThings API point and trail layers (`streaming` config block) |
 
 ## API
 

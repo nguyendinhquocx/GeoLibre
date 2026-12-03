@@ -56,7 +56,14 @@ import {
   registerTemporalLayer,
   unregisterTemporalLayer,
 } from "@geolibre/plugins/temporal-layers";
-import { isTimeSliderIdle } from "@geolibre/plugins/time-slider-state";
+import {
+  getTimelineState,
+  isTimeSliderIdle,
+  setTimelinePlaying,
+  setTimelineTime,
+  subscribeTimeline,
+} from "@geolibre/plugins/time-slider-state";
+import { setPluginDeckLayers } from "@geolibre/plugins/shared-deck-overlay";
 import {
   TIME_SLIDER_PLUGIN_ID,
   SWIPE_PLUGIN_ID,
@@ -1341,6 +1348,11 @@ const appApiHost: AppApiHost = {
   setZarrLayerSelector,
   registerTemporalLayer,
   unregisterTemporalLayer,
+  getTimelineState,
+  onTimelineChange: subscribeTimeline,
+  setTimelineTime,
+  setTimelinePlaying,
+  setPluginDeckLayers,
   queryOvertureFeatures,
   registerRightPanel,
   unregisterRightPanel,
@@ -1478,6 +1490,28 @@ export async function activatePluginForAssistant(
   }
   persistProjectPluginState(before);
   return true;
+}
+
+/**
+ * Turns a plugin off for Live MCP, as the Plugins menu does: a throw is
+ * contained in diagnostics, and the project records the plugin as off.
+ *
+ * @param pluginId - The id of an installed plugin.
+ * @param mapControllerRef - The primary map engine.
+ * @returns Whether the plugin is still on afterwards.
+ */
+export async function deactivatePluginForLiveMcp(
+  pluginId: string,
+  mapControllerRef: RefObject<MapEngine | null>,
+): Promise<boolean> {
+  const before = JSON.stringify(projectPluginStateSnapshot());
+  try {
+    await manager.deactivate(pluginId, createAppAPI(mapControllerRef));
+  } catch (error) {
+    reportPluginError(pluginId, "deactivate", error);
+  }
+  persistProjectPluginState(before);
+  return manager.isActive(pluginId);
 }
 
 function persistProjectPluginState(previousJson: string): void {
