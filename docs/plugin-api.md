@@ -302,6 +302,7 @@ export interface GeoLibreAppAPI {
   // getMap()?.getBounds() — see "Reading the viewport" below.
   getViewBounds?: () => [number, number, number, number] | null;
   getMap?: () => import("maplibre-gl").Map | null;
+  registerMapProtocol?: (scheme: string, load: import("maplibre-gl").AddProtocolAction) => () => void;
   // The active primary renderer, including while its canvas is being replaced.
   getMapRenderer?: () => "maplibre" | "mapbox" | "cesium" | "arcgis";
   // The CRS the map is drawn in ({ id, code, wmsSrs? }), or null on the default
@@ -1006,6 +1007,28 @@ if (result && !result.ok)
 
 `result.warnings` lists what the style asked for that GeoLibre could not represent. On failure, `reason` is `invalid` when the text is not a style in any format read, `no-match` when it parsed but describes no symbology the layer can wear, `unsupported-layer` when the layer is not a vector layer; the layer is left untouched.
 
+### Custom MapLibre tile protocols
+
+Call `app.registerMapProtocol?.(scheme, load)` when a plugin needs to serve tile
+URLs from its own data. It registers on GeoLibre's MapLibre instance, so a
+packaged plugin can use URLs such as `my-plugin-tiles://tiles/{z}/{x}/{y}` without
+bundling another copy of MapLibre. Use a plugin-specific lowercase scheme.
+GeoLibre rejects browser URL schemes, its own schemes (`pmtiles`, `cog`,
+anything starting with `geolibre-`, and those of its built-in plugins) and
+schemes that are already registered.
+
+The loader receives MapLibre's request and abort controller and returns a
+promise resolving to `{ data: ArrayBuffer }` for binary tiles. Tie any fetching
+or worker request to the abort signal. Call the returned disposer when replacing
+the tile source or dropping the protocol. GeoLibre also disposes registrations
+on plugin deactivation or failed activation. Callers supporting older GeoLibre
+releases should feature-detect the method.
+
+The registry is shared by every renderer. MapLibre loads the scheme directly,
+and the Cesium globe and the ArcGIS renderer read raster tile layers through the
+same loader. Mapbox has no custom protocols, so a scheme registered there loads
+nothing (see [Supporting the Mapbox renderer](#supporting-the-mapbox-renderer)).
+
 ## Raster and tile layers
 
 `addGeoJsonLayer` registers vector data as a native layer. For raster and tile data there are three matching helpers — `addTileLayer` (XYZ), `addWmtsLayer` (WMTS), and `addWmsLayer` (WMS). Each returns the new layer's id, and the layer appears in the Layers panel with full opacity, reorder, and styling support and persists with the project, so a plugin no longer has to call `getMap().addSource()/addLayer()` directly (which leaves the layer invisible to GeoLibre's layer store).
@@ -1173,7 +1196,7 @@ The URL must be absolute HTTP(S), and a template needs all three of `{z}`, `{x}`
 
 ### Authenticated tile requests
 
-A tile service that needs the signed-in user (an `Authorization` header, an API key header) can't take credentials in the tile URL without leaking them into the saved project. Pass `headers` to `addVectorTileLayer`, or call `setLayerRequestHeaders` for any tile layer (from `addVectorTileLayer`, `addTileLayer`, `addWmtsLayer` or Add Data), and GeoLibre adds them to the requests whose URL starts with the layer's tile template up to its first `{`, or with its TileJSON URL.
+A tile service that needs the signed-in user (an `Authorization` header, an API key header) can't take credentials in the tile URL without leaking them into the saved project. Pass `headers` to `addVectorTileLayer`, or call `setLayerRequestHeaders` for any tile layer (from `addVectorTileLayer`, `addTileLayer`, `addWmtsLayer` or Add Data), and GeoLibre adds them to the requests whose URL starts with the layer's tile template up to its first `{`, or with its TileJSON URL. A PMTiles layer's headers go with every range request for its archive URL.
 
 ```typescript
 const layerId = app.addVectorTileLayer?.("Sites", tilesUrl, {
@@ -1188,9 +1211,11 @@ app.setLayerRequestHeaders?.(layerId, { Authorization: `Bearer ${newAccessToken}
 - **Session only, and tied to the layer.** Headers are held in memory, never written to the layer, a saved project or a share. They're dropped when the layer is removed, whichever way (the Layers panel, undo, `removeLayer`), when its tile URL changes to another host or path (a token in the query string after the placeholders can change), and when another project opens. A layer that comes back (redo, or a reopened project) needs them set again; `setLayerRequestHeaders(layerId, null)` stops sending them, for example when the plugin deactivates.
 - **Scoped to one host.** The tile template must have a fixed host and the start of a path before its first `{`: `https://tiles.example.org/{z}/{x}/{y}.pbf` works, but `https://{s}.tiles.example.org/...` or `https://{z}.example.org/...` doesn't, since its match would be `https://` and the headers would reach every server. Those throw rather than register.
 - **One transform for everyone.** GeoLibre builds its MapLibre maps with a single `transformRequest` that adds the registered headers, and GeoLens's private rasters use it too, so don't call `getMap().setTransformRequest`: it would replace GeoLibre's and stop every layer's headers.
-- **MapLibre only.** The Mapbox, ArcGIS and Cesium renderers request tiles without them, and so does the desktop app's native WMS route, which fetches WMS tiles outside MapLibre.
+- **MapLibre only, except PMTiles.** The Mapbox, ArcGIS and Cesium renderers request tiles without them, and so does the desktop app's native WMS route, which fetches WMS tiles outside MapLibre. A remote PMTiles archive is read through one shared reader on MapLibre, Cesium and ArcGIS, so its range requests carry them on all three. Mapbox reads a vector archive itself, without them, and an archive GeoLibre signs for S3 is read through its signed URL, also without them.
+- **A PMTiles layer read before its headers are set.** When a project is reopened, GeoLibre can draw a PMTiles layer before the plugin has set its headers. The first read then fails, and MapLibre doesn't read the archive again once `setLayerRequestHeaders` is called. Removing the layer drops its headers, so register the archive's URL with `setUrlRequestHeaders`, then remove the layer and add it again; GeoLibre doesn't keep the failed read, so the new layer reads the archive afresh. A token that expires mid-session needs only `setLayerRequestHeaders`: the next read carries the new one.
+- **One archive, several layers.** Add Data splits a vector archive into one layer per source layer, and they all read the same archive. Headers set on one of them go with every read of it, but they belong to that layer: removing it stops them for the others. For an archive drawn by several layers, set them for its URL with `setUrlRequestHeaders` instead.
 - **CORS.** A header turns a tile request into one the browser preflights, so the service must allow the app's origin and the header (for example `Access-Control-Allow-Headers: Authorization`).
-- `setLayerRequestHeaders` returns false when there is no such layer or it has no tile URL. It throws on a header name that isn't a valid token or that the browser sets itself (`Cookie`, `Host`, `Origin`, `Sec-*`, `Proxy-*` and the rest of the Fetch standard's forbidden names), a name given twice in different cases, a value with a line break or a character above U+00FF, or an unscoped tile URL.
+- `setLayerRequestHeaders` returns false when there is no such layer or it has no tile URL or remote archive (a PMTiles archive held in memory or read from disk has no server to send them to, and one GeoLibre signs for S3 is read without them). It throws on a header name that isn't a valid token or that the browser sets itself (`Cookie`, `Host`, `Origin`, `Sec-*`, `Proxy-*` and the rest of the Fetch standard's forbidden names), a name given twice in different cases, a value with a line break or a character above U+00FF, or an unscoped tile URL.
 
 #### A source the plugin draws itself
 
@@ -1210,7 +1235,7 @@ map?.addSource("preview", {
 app.setUrlRequestHeaders?.("https://tiles.example.org/preview/", null);
 ```
 
-- Every tile and TileJSON request whose URL starts with the prefix carries the headers, whichever source asks, so set them before adding the source. The prefix follows a layer's rule (a fixed host and the start of a path; a template is cut at its first `{`), and an unscoped one throws.
+- Every tile and TileJSON request whose URL starts with the prefix carries the headers, whichever source asks, so set them before adding the source. So does every read of a remote PMTiles archive under the prefix, on every renderer but Mapbox. The prefix follows a layer's rule (a fixed host and the start of a path; a template is cut at its first `{`), and an unscoped one throws.
 - They belong to the plugin, not to a layer or the project: held in memory, never saved, and sent until the plugin clears them with `null`, so clear them in `deactivate`. Calling it again for the same prefix replaces them, which is how a refreshed token is put in.
 - Where a layer's own headers also match, the longer prefix wins, and on the same prefix the layer's do. The `MapLibre only` and `CORS` notes above apply here too.
 

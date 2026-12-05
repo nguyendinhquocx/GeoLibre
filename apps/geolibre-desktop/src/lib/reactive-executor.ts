@@ -8,6 +8,7 @@
 import type { FeatureCollection } from "geojson";
 import {
   DEFAULT_LAYER_STYLE,
+  buildReactiveDependencyGraph,
   coerceBoundParameterValue,
   extractDerivationDependencies,
   getEffectiveLayerDerivation,
@@ -66,6 +67,32 @@ export function getVectorToolLayerParamKeys(toolId: string): ReadonlySet<string>
   return new Set(
     tool.parameters.filter((p) => p.type === "layer" || p.type === "layers").map((p) => p.id),
   );
+}
+
+/**
+ * Live derived layers computed, directly or through other derived layers,
+ * from `layerId`, in project order. Removing `layerId` stops all of them
+ * updating, so the remove confirmation lists them.
+ */
+export function findReactiveDependentLayers(
+  layerId: string,
+  layers: readonly GeoLibreLayer[],
+  appParameters: readonly AppParameter[] = [],
+  models: readonly ProcessingModel[] = [],
+): GeoLibreLayer[] {
+  const graph = buildReactiveDependencyGraph(layers, appParameters, models, {
+    getToolLayerParamKeys: getVectorToolLayerParamKeys,
+  });
+  const dependents = new Set<string>();
+  const queue = [layerId];
+  for (let head = 0; head < queue.length; head++) {
+    for (const downstreamId of graph.dependentsByLayer.get(queue[head]) ?? []) {
+      if (downstreamId === layerId || dependents.has(downstreamId)) continue;
+      dependents.add(downstreamId);
+      queue.push(downstreamId);
+    }
+  }
+  return layers.filter((layer) => dependents.has(layer.id));
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +411,26 @@ export async function executeDerivedLayer(
             ...syntheticLayers.map((s) => makeSyntheticGeoJsonLayer(s.id, s.name, s.geojson)),
           ]
         : options.layers;
+
+    // A deleted input layer must fail loudly: the tool would only log and add
+    // no result, and the `?? empty` fallback below would publish that as a
+    // successful zero-feature recompute, wiping the derived layer's last good
+    // result with no error status.
+    const knownLayerIds = new Set(effectiveLayers.map((l) => l.id));
+    for (const paramDef of tool.parameters) {
+      if (paramDef.type !== "layer" && paramDef.type !== "layers") continue;
+      const value = parameters[paramDef.id];
+      const ids = (Array.isArray(value) ? value : [value]).filter(
+        (id): id is string => typeof id === "string" && id !== "",
+      );
+      if (ids.some((id) => !knownLayerIds.has(id))) {
+        throw new ReactiveExecutionError(
+          "appControls.errors.missingInputLayer",
+          `An input layer of "${layer.name}" is no longer in the project.`,
+          { layer: layer.name },
+        );
+      }
+    }
 
     const captured = await runAlgorithmCapture(tool, parameters, {
       layers: effectiveLayers,
