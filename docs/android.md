@@ -13,8 +13,11 @@ The Play build is signed and updates automatically:
 
 [Get GeoLibre on Google Play](https://play.google.com/store/apps/details?id=org.geolibre.app){ .md-button .md-button--primary }
 
-Prefer to sideload? Every [release](https://github.com/opengeos/GeoLibre/releases)
-attaches signed, per-ABI APKs — see [Downloads](downloads.md#android-installation).
+Prefer F-Droid or to sideload? GeoLibre's own
+[F-Droid repository](downloads.md#f-droid-repository-no-google-account-needed)
+serves the signed release APKs with automatic updates, and every
+[release](https://github.com/opengeos/GeoLibre/releases) attaches the same
+per-ABI APKs — see [Downloads](downloads.md#android-installation).
 The rest of this page is for developers building the app themselves.
 
 ## What works on Android vs desktop
@@ -284,8 +287,10 @@ is one-time Play Console onboarding.
    up, since losing it requires a Play support reset.
 3. **Upload the AAB** from the `geolibre-android-play-aab` CI artifact, or from
    the release's `geolibre-android.aab` asset once that artifact has expired. The
-   `versionCode` is derived from the version in `tauri.conf.json` and must
-   increase on every upload.
+   `versionCode` is `bundle.android.versionCode` in `tauri.android.conf.json`,
+   kept equal to `major * 1_000_000 + minor * 1_000 + patch` of the version in
+   `tauri.conf.json` (a test fails if they disagree), so bump both together. It
+   must increase on every upload.
 4. **Store listing assets:** 512×512 icon, a **1024×500 feature graphic**, and
    at least two phone screenshots. Add 7-inch and 10-inch tablet screenshots
    too — Play down-ranks apps without them, and a GIS workspace is genuinely
@@ -320,6 +325,35 @@ encrypted Google Play `DependencyInfoBlock`:
 - The reference `fdroiddata` recipe (`packaging/fdroid/org.geolibre.app.yml`)
   and one-time submission instructions live in
   [`packaging/fdroid/README.md`](https://github.com/opengeos/GeoLibre/blob/main/packaging/fdroid/README.md).
+
+### Self-hosted F-Droid repository
+
+Until the app is in F-Droid's main repository, the website workflow
+(`.github/workflows/pages.yml`) publishes GeoLibre's own F-Droid repository at
+`https://geolibre.app/fdroid/repo`. On every deploy, and right after the
+Android release build finishes, it downloads the `arm64` and `arm` APKs of the
+newest release that has them and runs `scripts/build-fdroid-repo.sh`, which
+signs the repository index with `fdroid update`. App metadata comes from
+`packaging/fdroid-repo/` and `fastlane/metadata/android/`.
+
+The index signing key is separate from the APK signing key. It lives in the
+`FDROID_REPO_KEYSTORE` (base64 PKCS#12, alias `geolibre-fdroid-repo`) and
+`FDROID_REPO_KEYSTORE_PASSWORD` repository secrets. Clients pin its
+fingerprint when they add the repository, so keep a backup: a new key means
+every user has to remove and re-add the repository. Without the secrets (forks,
+pull requests) the step is skipped and the rest of the site still deploys.
+
+With the secrets set, the step fails instead of skipping when the GitHub API
+errors or none of the last 10 non-draft, non-prerelease releases carries both
+the `arm64` and `arm` APKs. That keeps the previous deploy, and its
+`/fdroid/repo`, live rather than publishing a site without the repository, but
+it also blocks website deploys until the cause clears: after an API error,
+rerun the workflow once GitHub recovers; for missing APKs, one of those 10
+releases (usually a new one) must have both, and the workflow must run again.
+Releases get APKs only when the Android workflow has the release keystore. A
+lapse in the APK signing secrets therefore first leaves the repository on the
+newest release that still has APKs, and fails website builds only once none of
+the last 10 releases does.
 
 ## Known limitations / follow-ups
 

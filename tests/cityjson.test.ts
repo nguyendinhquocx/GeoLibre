@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
+import { buildElevation3dLayers } from "../packages/plugins/src/plugins/deckgl-viz/elevation";
 import { describe, it } from "node:test";
 import {
   CityJsonError,
   CITYJSON_SNIFF_BYTES,
   exceedsByteLimit,
-  isCityJsonFile,
+  isCityModelFile,
   isCityJsonFileName,
-  isCityJsonPath,
+  isCityModelPath,
   parseCityJson,
 } from "../apps/geolibre-desktop/src/lib/cityjson";
 import {
@@ -24,8 +25,12 @@ import {
 } from "../apps/geolibre-desktop/src/lib/cityjson-layers";
 import { extrusionBaseValue, extrusionHeightValue, type LayerStyle } from "../packages/core/src";
 import {
+  cityJsonHasMaterials,
+  cityJsonLods,
+  type CityMultiPolygon,
   cityJsonSurfaces,
   cityJsonSurfacesInSlices,
+  cityJsonWires,
 } from "../apps/geolibre-desktop/src/lib/cityjson-surfaces";
 import { faceShade, shadeFaces } from "../packages/plugins/src/plugins/deckgl-viz/face-shading";
 
@@ -99,7 +104,6 @@ describe("parseCityJson", () => {
           type: "Building",
           geometry: [
             { type: "GeometryInstance", template: 0, boundaries: [0] },
-            { type: "MultiPoint", boundaries: [0] },
             { type: "MultiSurface", boundaries: [[[0, 1, 99]]] },
           ],
         },
@@ -107,10 +111,9 @@ describe("parseCityJson", () => {
     );
     assert.deepEqual(model.skipped, {
       instances: 1,
-      pointsAndLines: 1,
       invalidObjects: 0,
       invalidGeometries: 1,
-      appearance: false,
+      textures: false,
     });
   });
 });
@@ -297,7 +300,7 @@ describe("CityJSON structure", () => {
     const model = parseCityJson(
       doc(
         { b: { type: "Building", geometry: [solids] } },
-        { version: "1.1", appearance: { materials: [] } },
+        { version: "1.1", appearance: { textures: [{ type: "PNG", image: "a.png" }] } },
       ),
     );
     const [geometry] = model.objects[0].geometries;
@@ -306,7 +309,7 @@ describe("CityJSON structure", () => {
       geometry.faces.map((face) => face.semantic),
       [null, "RoofSurface"],
     );
-    assert.equal(model.skipped.appearance, true);
+    assert.equal(model.skipped.textures, true);
   });
 
   it("calls small coordinates geographic", () => {
@@ -682,6 +685,53 @@ describe("face shading", () => {
   });
 });
 
+describe("CityJSON levels of detail", () => {
+  const surface = (lod: string, index: number) => ({
+    type: "MultiSurface",
+    lod,
+    boundaries: [[[0, 1, index]]],
+  });
+  const model = parseCityJson(
+    JSON.stringify({
+      type: "CityJSON",
+      version: "2.0",
+      transform: { scale: [1, 1, 1], translate: [0, 0, 0] },
+      vertices: [
+        [0, 0, 0],
+        [1, 0, 0],
+        [1, 1, 1],
+        [0, 1, 2],
+      ],
+      CityObjects: {
+        a: { type: "Building", geometry: [surface("2.2", 2), surface("1", 3)] },
+        b: { type: "Building", geometry: [surface("3", 2)] },
+      },
+    }),
+  );
+  const drawn = (lod?: string) =>
+    Object.fromEntries(
+      cityJsonSurfaces(model, lod).other.features.map((feature) => [
+        feature.properties!.id,
+        feature.properties!.lod,
+      ]),
+    );
+
+  it("lists the levels lowest first", () => {
+    assert.deepEqual(cityJsonLods(model), ["1", "2.2", "3"]);
+  });
+
+  it("builds the chosen level in slices too", async () => {
+    const sliced = await cityJsonSurfacesInSlices(model, { lod: "1", sliceMs: 0 });
+    assert.deepEqual(sliced, cityJsonSurfaces(model, "1"));
+  });
+
+  it("draws the chosen level, or the closest an object has", () => {
+    assert.deepEqual(drawn(), { a: "2.2", b: "3" });
+    assert.deepEqual(drawn("1"), { a: "1", b: "3" });
+    assert.deepEqual(drawn("3"), { a: "2.2", b: "3" });
+  });
+});
+
 describe("CityJSON drops and notices", () => {
   it("knows a CityJSON file by its name", () => {
     assert.ok(isCityJsonFileName("a/Rotterdam.City.JSON"));
@@ -693,7 +743,7 @@ describe("CityJSON drops and notices", () => {
   it("knows a plain .json CityJSON by what it declares", async () => {
     const check = (name: string, text: string) => {
       const bytes = new TextEncoder().encode(text);
-      return isCityJsonFile(
+      return isCityModelFile(
         name,
         () => bytes.length,
         async (offset, length) => bytes.slice(offset, offset + length),
@@ -710,11 +760,11 @@ describe("CityJSON drops and notices", () => {
     const fail = async (): Promise<Uint8Array> => {
       throw new Error("unreadable");
     };
-    assert.equal(await isCityJsonFile("a.json", () => 10, fail), false);
-    assert.equal(await isCityJsonFile("a.json", () => undefined, fail), false);
+    assert.equal(await isCityModelFile("a.json", () => 10, fail), false);
+    assert.equal(await isCityModelFile("a.json", () => undefined, fail), false);
     const never = () => assert.fail("no size needed");
-    assert.equal(await isCityJsonFile("a.geojson", never, fail), false);
-    assert.equal(await isCityJsonFile("a.city.json", never, fail), true);
+    assert.equal(await isCityModelFile("a.geojson", never, fail), false);
+    assert.equal(await isCityModelFile("a.city.json", never, fail), true);
   });
 });
 
@@ -944,7 +994,34 @@ describe("isCityJsonPath", () => {
 
   it("reads only ranges when it can", async () => {
     const size = async () => content.length;
-    assert.ok(await isCityJsonPath("a.json", { size, range, bytes: denied }, 100));
+    assert.ok(await isCityModelPath("a.json", { size, range, bytes: denied }, 100));
+  });
+
+  it("never reads a whole XML file to find out what it is", async () => {
+    const { reads, bytes } = counted();
+    assert.equal(
+      await isCityModelPath("a.gml", { size: async () => undefined, range: denied, bytes }, 100),
+      false,
+    );
+    assert.equal(
+      await isCityModelPath("a.xml", { size: denied, range: denied, bytes }, 100),
+      false,
+    );
+    assert.equal(reads.whole, 0);
+  });
+
+  it("still reads a known-size XML file whole when a range is denied", async () => {
+    const gml = new TextEncoder().encode(
+      '<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"/>',
+    );
+    const reads = { whole: 0 };
+    const bytes = async () => {
+      reads.whole += 1;
+      return gml;
+    };
+    const access = { size: async () => gml.length, range: denied, bytes };
+    assert.ok(await isCityModelPath("a.gml", access, 1000));
+    assert.equal(reads.whole, 1);
   });
 
   it("reads the whole file once when the size or a range is denied", async () => {
@@ -953,7 +1030,7 @@ describe("isCityJsonPath", () => {
       { size: async () => content.length, range: denied },
     ]) {
       const { reads, bytes } = counted();
-      assert.ok(await isCityJsonPath("a.json", { ...access, bytes }, 100));
+      assert.ok(await isCityModelPath("a.json", { ...access, bytes }, 100));
       assert.equal(reads.whole, 1);
     }
   });
@@ -961,21 +1038,21 @@ describe("isCityJsonPath", () => {
   it("does not read whole a file known to be too large", async () => {
     const { reads, bytes } = counted();
     const access = { size: async () => 101, range: denied, bytes };
-    assert.equal(await isCityJsonPath("a.json", access, 100), false);
+    assert.equal(await isCityModelPath("a.json", access, 100), false);
     assert.equal(reads.whole, 0);
   });
 
   it("leaves other files unread", async () => {
     const access = { size: denied, range: denied, bytes: denied };
-    assert.equal(await isCityJsonPath("a.geojson", access, 100), false);
-    assert.ok(await isCityJsonPath("a.city.json", access, 100));
+    assert.equal(await isCityModelPath("a.geojson", access, 100), false);
+    assert.ok(await isCityModelPath("a.city.json", access, 100));
   });
 });
 
 describe("CityJSON sniffing of plain .json", () => {
   const check = (text: string) => {
     const bytes = new TextEncoder().encode(text);
-    return isCityJsonFile(
+    return isCityModelFile(
       "a.json",
       () => bytes.length,
       async (offset, length) => bytes.subarray(offset, offset + length),
@@ -986,5 +1063,414 @@ describe("CityJSON sniffing of plain .json", () => {
     const quoted = '"properties":{"type":"CityJSON"}';
     assert.equal(await check(`{"type":"FeatureCollection","features":[{${quoted}}]}`), false);
     assert.equal(await check('{"type":"CityJSON","note":{"type":"FeatureCollection"}}'), true);
+  });
+});
+
+describe("CityJSON points and lines", () => {
+  const wires = {
+    type: "GenericCityObject",
+    geometry: [
+      { type: "MultiLineString", lod: "1", boundaries: [[0, 1], [0]] },
+      { type: "MultiPoint", lod: "1", boundaries: [1] },
+    ],
+  };
+  const extra = {
+    transform: { scale: [1, 1, 1], translate: [0, 0, 0] },
+    vertices: [
+      [0, 0, 5],
+      [1, 0, 7],
+    ],
+  };
+
+  it("draws them above the model's lowest point", () => {
+    const model = parseCityJson(doc({ a: wires }, extra));
+    const { lines, points } = cityJsonWires(model);
+    assert.deepEqual(lines.features[0].geometry.coordinates, [
+      [
+        [0, 0, 0],
+        [1, 0, 2],
+      ],
+    ]);
+    assert.deepEqual(points.features[0].geometry.coordinates, [[1, 0, 2]]);
+    assert.equal(points.features[0].properties!.id, "a");
+    assert.equal(points.features[0].properties!.roof_height, 2);
+    // The line of a single point.
+    assert.equal(model.skipped.invalidGeometries, 1);
+  });
+
+  it("offers the levels of lines and points only where they give a choice", () => {
+    const surface = { type: "MultiSurface", lod: "2", boundaries: [[[0, 1, 2]]] };
+    const dot = (lod: string) => ({ type: "MultiPoint", lod, boundaries: [0] });
+    const triangle = { ...extra, vertices: [...extra.vertices, [0, 1, 5]] };
+    const levels = (geometry: unknown[]) =>
+      cityJsonLods(parseCityJson(doc({ a: { type: "GenericCityObject", geometry } }, triangle)));
+    assert.deepEqual(levels([surface, dot("1")]), ["2"]);
+    assert.deepEqual(levels([surface, dot("1"), dot("3")]), ["1", "2", "3"]);
+  });
+
+  it("doesn't let a point above a roof make its object taller", () => {
+    const model = parseCityJson(
+      doc(
+        {
+          a: {
+            type: "Building",
+            geometry: [
+              { type: "MultiSurface", lod: "2", boundaries: [[[0, 1, 2]]] },
+              { type: "MultiPoint", lod: "2", boundaries: [3, 4] },
+            ],
+          },
+        },
+        {
+          ...extra,
+          vertices: [
+            [0, 0, 5],
+            [1, 0, 5],
+            [0, 1, 15],
+            [0, 0, 20],
+            [0, 0, 3],
+          ],
+        },
+      ),
+    );
+    const [surface] = cityJsonSurfaces(model).other.features;
+    assert.equal(surface.properties!.height, 10);
+    // Still drawn from the lowest point of the model, here the one below the faces.
+    assert.deepEqual(cityJsonWires(model).points.features[0].geometry.coordinates, [
+      [0, 0, 17],
+      [0, 0, 0],
+    ]);
+    assert.equal(surface.geometry.coordinates[0][0][0][2], 2);
+  });
+
+  it("counts the ones that draw nothing", () => {
+    const empty = {
+      type: "GenericCityObject",
+      geometry: [
+        { type: "MultiPoint", boundaries: [] },
+        { type: "MultiPoint", boundaries: [999] },
+        { type: "MultiLineString", boundaries: [[0]] },
+      ],
+    };
+    const model = parseCityJson(doc({ a: empty }, extra));
+    assert.equal(model.skipped.invalidGeometries, 3);
+    assert.deepEqual(model.objects[0].geometries, []);
+  });
+
+  it("places the points and lines of a template", () => {
+    const tree = {
+      type: "SolitaryVegetationObject",
+      geometry: [
+        {
+          type: "GeometryInstance",
+          template: 0,
+          boundaries: [0],
+          transformationMatrix: [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        },
+      ],
+    };
+    const model = parseCityJson(
+      doc(
+        { t: tree },
+        {
+          ...extra,
+          "geometry-templates": {
+            templates: [{ type: "MultiPoint", boundaries: [0] }],
+            "vertices-templates": [[1, 2, 3]],
+          },
+        },
+      ),
+    );
+    assert.deepEqual(model.objects[0].geometries[0].points, [[11, 2, 8]]);
+  });
+});
+
+describe("CityJSON materials", () => {
+  const model = parseCityJson(
+    JSON.stringify({
+      type: "CityJSON",
+      version: "2.0",
+      transform: { scale: [1, 1, 1], translate: [0, 0, 0] },
+      vertices: [
+        [0, 0, 0],
+        [1, 0, 0],
+        [0, 1, 1],
+      ],
+      appearance: {
+        "default-theme-material": "summer",
+        materials: [{ diffuseColor: [1, 0, 0], transparency: 0.5 }, { diffuseColor: [0, 0, 1] }],
+      },
+      "geometry-templates": {
+        templates: [
+          { type: "MultiSurface", boundaries: [[[0, 1, 2]]], material: { summer: { value: 1 } } },
+        ],
+        "vertices-templates": [
+          [0, 0, 0],
+          [1, 0, 0],
+          [0, 1, 1],
+        ],
+      },
+      CityObjects: {
+        a: {
+          type: "Building",
+          geometry: [
+            {
+              type: "Solid",
+              lod: "2",
+              boundaries: [[[[0, 1, 2]], [[0, 2, 1]]]],
+              material: { winter: { value: 1 }, summer: { values: [[0, null]] } },
+            },
+          ],
+        },
+        tree: {
+          type: "SolitaryVegetationObject",
+          geometry: [
+            {
+              type: "GeometryInstance",
+              template: 0,
+              boundaries: [0],
+              transformationMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+            },
+          ],
+        },
+      },
+    }),
+  );
+  const faceColors = (materials?: boolean) =>
+    (cityJsonSurfaces(model, undefined, materials).other.features[0].geometry as CityMultiPolygon)
+      .faceColors;
+
+  it("colors faces from the default theme, templates included", () => {
+    const colors = model.objects.map((object) =>
+      object.geometries[0].faces.map((face) => face.color),
+    );
+    assert.deepEqual(colors, [[[255, 0, 0, 128], null], [[0, 0, 255, 255]]]);
+    assert.equal(cityJsonHasMaterials(model), true);
+    assert.equal(model.skipped.textures, false);
+  });
+
+  it("honors a default material theme named with an empty string", () => {
+    const read = (theme: string | null) =>
+      parseCityJson(
+        JSON.stringify({
+          type: "CityJSON",
+          version: "2.0",
+          transform: { scale: [1, 1, 1], translate: [0, 0, 0] },
+          vertices: [
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 1, 1],
+          ],
+          appearance: {
+            ...(theme === null ? {} : { "default-theme-material": theme }),
+            materials: [{ diffuseColor: [1, 0, 0] }, { diffuseColor: [0, 0, 1] }],
+          },
+          CityObjects: {
+            a: {
+              type: "Building",
+              geometry: [
+                {
+                  type: "MultiSurface",
+                  lod: "2",
+                  boundaries: [[[0, 1, 2]]],
+                  material: { other: { values: [0] }, "": { values: [1] } },
+                },
+              ],
+            },
+          },
+        }),
+      ).objects[0].geometries[0].faces[0].color;
+    // The theme named "" is the one chosen; without a default, the first one is.
+    assert.deepEqual(read(""), [0, 0, 255, 255]);
+    assert.deepEqual(read(null), [255, 0, 0, 255]);
+  });
+
+  it("carries the colors beside the faces, only when wanted", () => {
+    assert.deepEqual(faceColors(), [[255, 0, 0, 128], null]);
+    assert.equal(faceColors(false), undefined);
+  });
+
+  it("ignores a saved face color outside 0 to 255", () => {
+    const square = [
+      [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [0, 0],
+      ],
+    ];
+    const data = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {},
+          geometry: {
+            type: "MultiPolygon",
+            coordinates: [square, square, square],
+            faceColors: [
+              [10, 20, 30, 255],
+              [300, 0, 0, 255],
+              [0, 0, 0, -1],
+            ],
+          },
+        },
+      ],
+    } as unknown as Parameters<typeof shadeFaces>[0];
+    const colors = shadeFaces(data).features.map((face) => (face as { color?: number[] }).color);
+    assert.deepEqual(colors, [[10, 20, 30, 255], undefined, undefined]);
+  });
+
+  it("fills a face with its color, shaded, under the layer's opacity", () => {
+    const props: Record<string, unknown>[] = [];
+    class FakeLayer {
+      constructor(given: Record<string, unknown>) {
+        props.push(given);
+      }
+    }
+    const deck = { layers: { GeoJsonLayer: FakeLayer, IconLayer: FakeLayer } };
+    const layer = {
+      id: "l",
+      type: "geojson",
+      opacity: 1,
+      metadata: { shadeFaces: true },
+      geojson: cityJsonSurfaces(model).other,
+      style: { fillColor: "#000000", fillOpacity: 0.5, strokeColor: "#000000", strokeWidth: 0 },
+    };
+    buildElevation3dLayers(
+      deck as unknown as Parameters<typeof buildElevation3dLayers>[0],
+      layer as unknown as Parameters<typeof buildElevation3dLayers>[1],
+    );
+    const { data, getFillColor } = props[0] as {
+      data: { features: { shade: number }[] };
+      getFillColor: (face: unknown) => number[];
+    };
+    const [red, plain] = data.features;
+    const [r, g, b, a] = getFillColor(red);
+    assert.deepEqual([r, g, b], [255 * red.shade, 0, 0]);
+    assert.ok(Math.abs(a - 64) < 1);
+    assert.deepEqual(getFillColor(plain).slice(0, 3), [0, 0, 0]);
+  });
+});
+
+describe("CityJSON textures", () => {
+  const square = [
+    [0, 0, 0],
+    [1, 0, 0],
+    [1, 1, 0],
+    [0, 1, 0],
+  ];
+  const read = (values: unknown) =>
+    parseCityJson(
+      JSON.stringify({
+        type: "CityJSON",
+        version: "2.0",
+        transform: { scale: [1, 1, 1], translate: [0, 0, 0] },
+        vertices: square,
+        appearance: {
+          textures: [{ type: "JPG", image: "appearance/wall.jpg", wrapMode: "wrap" }],
+          "vertices-texture": [
+            [0, 0],
+            [2, 0],
+            [2, 2],
+            [0, 2],
+          ],
+        },
+        CityObjects: {
+          a: {
+            type: "Building",
+            geometry: [
+              {
+                type: "MultiSurface",
+                lod: "2",
+                boundaries: [[[0, 1, 2, 3]]],
+                texture: { visual: { values } },
+              },
+            ],
+          },
+        },
+      }),
+    );
+
+  it("keeps each point's texture coordinates", () => {
+    const model = read([[[0, 0, 1, 2, 3]]]);
+    assert.deepEqual(model.textures, [{ image: "appearance/wall.jpg", wrap: "wrap" }]);
+    assert.deepEqual(model.objects[0].geometries[0].faces[0].texture, {
+      index: 0,
+      uv: [
+        [
+          [0, 0],
+          [2, 0],
+          [2, 2],
+          [0, 2],
+        ],
+      ],
+    });
+  });
+
+  it("leaves a face untextured when its coordinates are incomplete", () => {
+    for (const values of [[[[null]]], [[[0, 0, 1, 2]]], [[[0, 0, 1, 2, 9]]], [[[5, 0, 1, 2, 3]]]]) {
+      const face = read(values).objects[0].geometries[0].faces[0];
+      assert.equal(face.texture, undefined);
+    }
+  });
+
+  it("keeps an entry without an image as null so indices still line up", () => {
+    const document = JSON.parse(
+      JSON.stringify({
+        type: "CityJSON",
+        version: "2.0",
+        transform: { scale: [1, 1, 1], translate: [0, 0, 0] },
+        vertices: square,
+        appearance: { textures: [{ type: "JPG" }, { type: "JPG", image: "a.jpg" }] },
+        CityObjects: {},
+      }),
+    );
+    assert.deepEqual(parseCityJson(JSON.stringify(document)).textures, [
+      null,
+      { image: "a.jpg", wrap: null },
+    ]);
+    document.appearance.textures = [{ type: "JPG" }];
+    assert.equal(parseCityJson(JSON.stringify(document)).textures, undefined);
+  });
+
+  it("honors a default texture theme named with an empty string", () => {
+    const model = parseCityJson(
+      JSON.stringify({
+        type: "CityJSON",
+        version: "2.0",
+        transform: { scale: [1, 1, 1], translate: [0, 0, 0] },
+        vertices: square,
+        appearance: {
+          textures: [
+            { type: "JPG", image: "other.jpg" },
+            { type: "JPG", image: "chosen.jpg" },
+          ],
+          "default-theme-texture": "",
+          "vertices-texture": [
+            [0, 0],
+            [1, 0],
+            [1, 1],
+            [0, 1],
+          ],
+        },
+        CityObjects: {
+          a: {
+            type: "Building",
+            geometry: [
+              {
+                type: "MultiSurface",
+                lod: "2",
+                boundaries: [[[0, 1, 2, 3]]],
+                texture: {
+                  other: { values: [[[0, 0, 1, 2, 3]]] },
+                  "": { values: [[[1, 0, 1, 2, 3]]] },
+                },
+              },
+            ],
+          },
+        },
+      }),
+    );
+    assert.equal(model.objects[0].geometries[0].faces[0].texture?.index, 1);
   });
 });

@@ -266,4 +266,78 @@ describe("F-Droid repository metadata invariants", () => {
     // Directory-local commands in prebuild/build must stay isolated in subshells.
     assert.doesNotMatch(recipe, /^\s*-\s+cd\s+/m);
   });
+
+  it("commits the Android versionCode that F-Droid checkupdates reads from each tag", () => {
+    // Tauri derives the versionCode at build time, which F-Droid's update bot
+    // cannot see, so it is committed in tauri.android.conf.json. It must match
+    // Tauri's own formula, or a release bump that forgot it ships a stale code.
+    const recipe = readFileSync("packaging/fdroid/org.geolibre.app.yml", "utf8");
+    const updateCheckData = recipe.match(/^UpdateCheckData: (.+)$/m)?.[1];
+    assert.ok(updateCheckData, "recipe has UpdateCheckData");
+    const [codeFile, codeRegex, nameFile, nameRegex] = updateCheckData.split("|");
+    // checkupdates uses Python `re`; these patterns are JS-compatible too.
+    const code = readFileSync(codeFile, "utf8").match(new RegExp(codeRegex))?.[1];
+    const name = readFileSync(nameFile, "utf8").match(new RegExp(nameRegex))?.[1];
+    assert.ok(code && name, "UpdateCheckData regexes match the Tauri configs");
+
+    const tauriConf = JSON.parse(
+      readFileSync("apps/geolibre-desktop/src-tauri/tauri.conf.json", "utf8"),
+    );
+    const androidConf = JSON.parse(
+      readFileSync("apps/geolibre-desktop/src-tauri/tauri.android.conf.json", "utf8"),
+    );
+    assert.equal(name, tauriConf.version);
+    const [major, minor, patch] = String(tauriConf.version).split(".").map(Number);
+    const expected = major * 1_000_000 + minor * 1_000 + patch;
+    assert.equal(androidConf.bundle.android.versionCode, expected);
+    assert.equal(Number(code), expected);
+    assert.match(recipe, /^AutoUpdateMode: Version$/m);
+  });
+});
+
+describe("Self-hosted F-Droid repository", () => {
+  it("reads the index signing secrets from the environment only", () => {
+    const config = readFileSync("packaging/fdroid-repo/config.yml", "utf8");
+    // fdroidserver resolves `{env: NAME}`; a literal value here would publish
+    // the keystore password in the repository.
+    assert.match(config, /^keystorepass: \{ ?env: FDROID_REPO_KEYSTORE_PASSWORD ?\}$/m);
+    assert.match(config, /^keypass: \{ ?env: FDROID_REPO_KEYSTORE_PASSWORD ?\}$/m);
+    assert.match(config, /^keystore: keystore\.p12$/m);
+  });
+
+  it("keeps the app metadata in step with the fdroiddata recipe", () => {
+    const fields = (text: string) => {
+      const out = new Map<string, string>();
+      // Top-level scalar keys and the Categories list.
+      for (const match of text.matchAll(/^([A-Z][A-Za-z]+): (.+)$/gm)) {
+        out.set(match[1], match[2].trim());
+      }
+      const categories = text.match(/^Categories:\n((?: {2}- .+\n)+)/m)?.[1] ?? "";
+      out.set("Categories", categories.trim());
+      return out;
+    };
+    const repo = fields(
+      readFileSync("packaging/fdroid-repo/metadata/org.geolibre.app.yml", "utf8"),
+    );
+    const recipe = fields(readFileSync("packaging/fdroid/org.geolibre.app.yml", "utf8"));
+    for (const [key, value] of repo) {
+      assert.equal(value, recipe.get(key), `${key} differs from the fdroiddata recipe`);
+    }
+    for (const key of ["Categories", "License", "AuthorName", "AuthorWebSite", "AutoName"]) {
+      assert.ok(repo.has(key), `self-hosted metadata sets ${key}`);
+    }
+  });
+
+  it("serves the repository at the address the install docs give", () => {
+    const config = readFileSync("packaging/fdroid-repo/config.yml", "utf8");
+    const url = config.match(/^repo_url: (\S+)$/m)?.[1];
+    assert.equal(url, "https://geolibre.app/fdroid/repo");
+    const downloads = readFileSync("docs/downloads.md", "utf8");
+    assert.ok(downloads.includes(`${url}?fingerprint=`), "docs link the repository");
+    // The website workflow writes the repository to the matching site path.
+    const pages = readFileSync(".github/workflows/pages.yml", "utf8");
+    // Match the actual invocation (not a comment) and its output path.
+    const outDir = pages.match(/^\s*run: scripts\/build-fdroid-repo\.sh "\$APK_DIR" (\S+)$/m)?.[1];
+    assert.equal(outDir, `site${new URL(url ?? "").pathname}`);
+  });
 });

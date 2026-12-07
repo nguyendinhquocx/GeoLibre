@@ -1,5 +1,5 @@
 /**
- * Adding a CityJSON model to the project: the steps the Add Data dialog and
+ * Adding a CityJSON or CityGML model to the project: the steps the Add Data dialog and
  * drag and drop share, on top of `lib/cityjson-import.ts`.
  */
 import {
@@ -18,6 +18,8 @@ import {
   type CityJsonModel,
   CITYJSON_MAX_BYTES,
 } from "../../../lib/cityjson";
+import { parseCityGml } from "../../../lib/citygml";
+import { orientCityGml } from "../../../lib/citygml-crs";
 import {
   buildCityJsonImport,
   CityJsonImportError,
@@ -25,6 +27,7 @@ import {
   type CityJsonImport,
   type CityJsonImportOptions,
 } from "../../../lib/cityjson-import";
+import { cityJsonEpsgCode } from "../../../lib/cityjson-crs";
 import { notify } from "../../../lib/notify";
 import { createBaseLayer, layerNameFromPath } from "./helpers";
 
@@ -33,10 +36,12 @@ export function cityLayerName(path: string, fallback: string): string {
   return layerNameFromPath(path, fallback).replace(/\.city$/i, "") || fallback;
 }
 
-/** {@link parseCityJson}, with its errors translated. */
-export function readCityJson(text: string, t: TFunction): CityJsonModel {
+/** Read a CityJSON or CityGML document, with its errors translated. */
+export async function readCityModel(text: string, t: TFunction): Promise<CityJsonModel> {
   try {
-    return parseCityJson(text);
+    // A CityGML model keeps the file's axis order here: the order to use
+    // depends on the coordinate system in effect, known only when it is added.
+    return /^\uFEFF?\s*</.test(text) ? parseCityGml(text) : parseCityJson(text);
   } catch (error) {
     if (error instanceof CityJsonError) throw new Error(t(`addData.cityjson.error.${error.code}`));
     throw error;
@@ -66,7 +71,17 @@ export async function buildCityJsonLayers(
 ): Promise<CityJsonLayers> {
   let built: CityJsonImport;
   try {
-    built = await buildCityJsonImport(model, options);
+    // The file's own axis order applies when no coordinate system was entered
+    // and when the one entered is the file's own. Another one, or one for a
+    // file that names none, is read as written: X east.
+    // CRS84 and EPSG:4326 share a code but not an axis order: not the same system.
+    const systemOf = (name: string) =>
+      /CRS:?84h?$/i.test(name.trim()) ? "CRS84" : cityJsonEpsgCode(name);
+    const typed = systemOf(options.crs?.trim() ?? "");
+    const own = model.referenceSystem ? systemOf(model.referenceSystem) : null;
+    const keepsOrder = !options.crs?.trim() || (typed !== null && typed === own);
+    const oriented = model.format === "citygml" && keepsOrder ? await orientCityGml(model) : model;
+    built = await buildCityJsonImport(oriented, options);
   } catch (error) {
     if (error instanceof CityJsonImportError) {
       throw new Error(t(`addData.cityjson.error.${error.code}`, { crs: error.crs }));
@@ -81,6 +96,7 @@ export async function buildCityJsonLayers(
       { type: "geojson", url: path },
       {
         sourceKind: "cityjson",
+        cityModelFormat: model.format ?? "cityjson",
         cityJsonVersion: model.version,
         sourceCrs: `EPSG:${built.code}`,
         featureCount: geojson.features.length,
@@ -173,7 +189,7 @@ export async function importCityJsonDrops(
       if (exceedsByteLimit(text, CITYJSON_MAX_BYTES)) throw tooLarge();
       const name = cityLayerName(file.path, t("addData.cityjson.defaultName"));
       const { layers, warnings } = await buildCityJsonLayers(
-        readCityJson(text, t),
+        await readCityModel(text, t),
         { path: file.path, name, t },
         { display: "surfaces" },
       );

@@ -9,25 +9,54 @@
  * A geometry instance is read as its template placed by its matrix at its
  * reference point.
  *
- * Not read yet, and reported in the warnings: point and line geometries and
- * appearance (materials and textures).
+ * A face's material is read as its diffuse color, and its texture as an image
+ * with coordinates for every point. Textures aren't drawn yet, which the
+ * warnings report.
  */
 
 /** A vertex: X, Y, Z. */
 export type CityPoint = [number, number, number];
+
+/** A texture coordinate: U, V, with V upwards. */
+export type CityUv = [number, number];
+
+/** An image faces are textured with. */
+export interface CityTexture {
+  /** The image's address as the document writes it, usually a relative path. */
+  image: string;
+  /** How coordinates outside 0 to 1 are read, e.g. `wrap`, which repeats the image. */
+  wrap: string | null;
+}
+
+/** The texture on a face. */
+export interface CityFaceTexture {
+  /** The image's place in the model's `textures`. */
+  index: number;
+  /** One coordinate per point, ring by ring as in the face. */
+  uv: CityUv[][];
+}
 
 /** A face: its exterior ring first, then its holes. Rings are not closed. */
 export interface CityFace {
   rings: CityPoint[][];
   /** The face's semantic surface type, e.g. `RoofSurface`. */
   semantic: string | null;
+  /** The diffuse color of the face's material, when it has one. */
+  color: CityColor | null;
+  /** The face's texture, when every one of its points has coordinates. */
+  texture?: CityFaceTexture;
 }
 
-/** The faces of one surface or solid geometry. */
+/** Red, green, blue and opacity, 0 to 255. */
+export type CityColor = [number, number, number, number];
+
+/** One geometry: the faces of a surface or solid, or its lines or points. */
 export interface CityGeometry {
   /** The level of detail as the file writes it, e.g. `"2.2"`. */
   lod: string | null;
   faces: CityFace[];
+  lines: CityPoint[][];
+  points: CityPoint[];
 }
 
 export interface CityObject {
@@ -42,19 +71,22 @@ export interface CityObject {
 export interface CityJsonSkipped {
   /** Geometry instances that couldn't be placed. */
   instances: number;
-  pointsAndLines: number;
   /** Entries of `CityObjects` that aren't objects. */
   invalidObjects: number;
   /** Geometries left out, or read without some of their rings. */
   invalidGeometries: number;
-  appearance: boolean;
+  textures: boolean;
 }
 
 export interface CityJsonModel {
+  /** The format read; CityJSON when omitted. */
+  format?: "citygml";
   version: string;
   /** `metadata.referenceSystem`, when the document names one. */
   referenceSystem: string | null;
   objects: CityObject[];
+  /** The images the faces' textures point to, by index; null for one without an image. */
+  textures?: (CityTexture | null)[];
   /** True when every vertex and placed instance point fits longitude/latitude bounds. */
   coordinatesLookGeographic: boolean;
   skipped: CityJsonSkipped;
@@ -65,7 +97,18 @@ export function isCityJsonFileName(name: string): boolean {
   return /\.(city\.json|cityjson)$/i.test(name);
 }
 
-/** How much of each end of a `.json` file is searched for the CityJSON type. */
+/** Whether the start of a document says it is a CityGML model. */
+export function declaresCityGml(sample: string): boolean {
+  // The root is the first element: not one named in a comment or further down.
+  const start = sample.replace(
+    /^(?:[\s\uFEFF]|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>[]*(?:\[[\s\S]*?\]\s*)?>)*/i,
+    "",
+  );
+  const tag = /^<(?:[\w.-]+:)?CityModel(?=[\s>/])[^>]*>/.exec(start)?.[0];
+  return tag !== undefined && tag.includes("opengis.net/citygml");
+}
+
+/** How much of each end of a `.json`, `.gml` or `.xml` file is searched for the model's type. */
 export const CITYJSON_SNIFF_BYTES = 64 * 1024;
 
 /** The largest CityJSON file that is read. */
@@ -81,24 +124,30 @@ export interface LocalFileAccess {
 }
 
 /**
- * {@link isCityJsonFile} for a file on disk. When its size or a range of it is
+ * {@link isCityModelFile} for a file on disk. When its size or a range of it is
  * denied, the whole file is read once instead, unless it is known to be over
  * `maxBytes`.
  *
  * @param name - The file name or path.
  * @param access - The reads.
  * @param maxBytes - The largest file read whole.
- * @returns Whether it is CityJSON.
+ * @returns Whether it is a city model.
  */
-export function isCityJsonPath(
+export function isCityModelPath(
   name: string,
   access: LocalFileAccess,
   maxBytes: number,
 ): Promise<boolean> {
   let known: number | undefined;
   let whole: Promise<Uint8Array> | undefined;
-  const readWhole = () => (whole ??= access.bytes());
-  return isCityJsonFile(
+  const xml = /\.(gml|xml)$/i.test(name);
+  // Any XML file dropped comes here, and most are not city models: one whose
+  // size is not known is not worth reading whole to find out.
+  const readWhole = () =>
+    xml && known === undefined
+      ? Promise.reject(new Error("size unknown"))
+      : (whole ??= access.bytes());
+  return isCityModelFile(
     name,
     async () => (known = (await access.size()) ?? (await readWhole()).byteLength),
     async (offset, length) => {
@@ -115,27 +164,30 @@ export function isCityJsonPath(
 }
 
 /**
- * Whether a file is CityJSON: by its name, or for a plain `.json`, by the type
- * it declares near its start or its end (writers that sort keys put it last).
+ * Whether a file is a city model: CityJSON by its name or, for a plain `.json`,
+ * by the type it declares near its start or its end (writers that sort keys put
+ * it last); CityGML by the root of a `.gml` or `.xml`.
  *
  * @param name - The file name or path.
  * @param size - The file size in bytes, when known; asked only for a `.json`.
  * @param read - Reads a byte range of the file.
  * @returns False when the file can't be read, so the usual loader reports it.
  */
-export async function isCityJsonFile(
+export async function isCityModelFile(
   name: string,
   size: () => number | undefined | Promise<number | undefined>,
   read: (offset: number, length: number) => Promise<Uint8Array>,
 ): Promise<boolean> {
   if (isCityJsonFileName(name)) return true;
-  if (!/\.json$/i.test(name)) return false;
+  const xml = /\.(gml|xml)$/i.test(name);
+  if (!xml && !/\.json$/i.test(name)) return false;
   try {
     const total = await size();
     if (total === undefined) return false;
     const length = Math.min(total, CITYJSON_SNIFF_BYTES);
-    for (const offset of new Set([0, total - length])) {
+    for (const offset of new Set(xml ? [0] : [0, total - length])) {
       const sample = new TextDecoder().decode(await read(offset, length));
+      if (xml) return declaresCityGml(sample);
       const city = sample.search(/"type"\s*:\s*"CityJSON"/);
       // A collection that opens as GeoJSON stays GeoJSON, whatever it quotes later.
       const collection = offset === 0 ? sample.search(/"type"\s*:\s*"FeatureCollection"/) : -1;
@@ -148,7 +200,14 @@ export async function isCityJsonFile(
   return false;
 }
 
-export type CityJsonErrorCode = "invalidJson" | "notCityJson" | "version" | "transform";
+export type CityJsonErrorCode =
+  | "invalidJson"
+  | "notCityJson"
+  | "version"
+  | "transform"
+  | "xml"
+  | "notCityGml"
+  | "gmlVersion";
 
 export class CityJsonError extends Error {
   constructor(
@@ -173,9 +232,98 @@ const SURFACE_DEPTH: Record<string, number> = {
  * Most points all instances of a document may place together, so a small file
  * can't repeat a large template without bound.
  */
-const MAX_INSTANCE_POINTS = 1_000_000;
+export const MAX_INSTANCE_POINTS = 1_000_000;
 
 type Json = Record<string, unknown>;
+
+/** The document's materials and textures, and which theme of each to read. */
+interface Appearance {
+  colors: (CityColor | null)[];
+  /** `default-theme-material`; a geometry without it uses its first theme. */
+  theme: string | null;
+  /** By index; null for a texture without an image. */
+  textures: (CityTexture | null)[];
+  textureTheme: string | null;
+  uvs: unknown[];
+}
+
+/** A color from a diffuse color and transparency, each 0 to 1. */
+export function materialColor([r, g, b]: CityPoint, transparency: number): CityColor {
+  const scale = (value: number) => Math.round(Math.min(1, Math.max(0, value)) * 255);
+  return [scale(r), scale(g), scale(b), scale(1 - (transparency || 0))];
+}
+
+function readAppearance(appearance: unknown): Appearance {
+  const block = isRecord(appearance) ? appearance : {};
+  const theme = block["default-theme-material"];
+  const textureTheme = block["default-theme-texture"];
+  return {
+    textures: (Array.isArray(block.textures) ? block.textures : []).map((texture) => {
+      if (!isRecord(texture) || typeof texture.image !== "string" || !texture.image) return null;
+      return {
+        image: texture.image,
+        wrap: typeof texture.wrapMode === "string" ? texture.wrapMode : null,
+      };
+    }),
+    textureTheme: typeof textureTheme === "string" ? textureTheme : null,
+    uvs: Array.isArray(block["vertices-texture"]) ? block["vertices-texture"] : [],
+    colors: (Array.isArray(block.materials) ? block.materials : []).map((material) => {
+      if (!isRecord(material) || !isTriple(material.diffuseColor)) return null;
+      return materialColor(material.diffuseColor, Number(material.transparency ?? 0));
+    }),
+    theme: typeof theme === "string" ? theme : null,
+  };
+}
+
+/** A geometry's `material` or `texture` entry for a theme, else its first one. */
+function themeEntry(themes: unknown, theme: string | null): Json | undefined {
+  if (!isRecord(themes)) return undefined;
+  const chosen =
+    theme !== null && Object.hasOwn(themes, theme) ? themes[theme] : Object.values(themes)[0];
+  return isRecord(chosen) ? chosen : undefined;
+}
+
+/**
+ * A geometry's material indices: one for all of it, or nested like its
+ * semantic values.
+ */
+function materialValues(geometry: Json, { theme }: Appearance): unknown {
+  const chosen = themeEntry(geometry.material, theme);
+  return typeof chosen?.value === "number" ? chosen.value : chosen?.values;
+}
+
+/**
+ * The texture of a face from its `values`: for each ring, the texture's index
+ * and one coordinate index per point. Undefined unless every ring has them all
+ * for the same texture.
+ */
+function readFaceTexture(
+  values: unknown,
+  rings: { points: number; position: number }[],
+  { textures, uvs }: Appearance,
+): CityFaceTexture | undefined {
+  if (!Array.isArray(values)) return undefined;
+  let index: number | undefined;
+  const uv: CityUv[][] = [];
+  for (const { points, position } of rings) {
+    const entry: unknown = values[position];
+    if (!Array.isArray(entry) || entry.length !== points + 1) return undefined;
+    const [texture, ...corners] = entry as unknown[];
+    if (typeof texture !== "number" || !textures[texture]) return undefined;
+    if (index !== undefined && index !== texture) return undefined;
+    index = texture;
+    const ring: CityUv[] = [];
+    for (const corner of corners) {
+      const pair = typeof corner === "number" ? uvs[corner] : undefined;
+      if (!Array.isArray(pair) || !Number.isFinite(pair[0]) || !Number.isFinite(pair[1])) {
+        return undefined;
+      }
+      ring.push([pair[0] as number, pair[1] as number]);
+    }
+    uv.push(ring);
+  }
+  return index === undefined ? undefined : { index, uv };
+}
 
 /** The shapes geometry instances place, in their own coordinates. */
 interface Templates {
@@ -187,9 +335,11 @@ interface Templates {
   budget: number;
   /** True once a placed point falls outside longitude/latitude bounds. */
   beyondDegrees: boolean;
+  /** The document's materials and textures, which templates use like any geometry. */
+  appearance: Appearance;
 }
 
-function readTemplates(raw: unknown): Templates {
+function readTemplates(raw: unknown, appearance: Appearance): Templates {
   const block = isRecord(raw) ? raw : {};
   const vertices = Array.isArray(block["vertices-templates"]) ? block["vertices-templates"] : [];
   return {
@@ -199,6 +349,7 @@ function readTemplates(raw: unknown): Templates {
     read: new Map(),
     budget: MAX_INSTANCE_POINTS,
     beyondDegrees: false,
+    appearance,
   };
 }
 
@@ -242,25 +393,46 @@ function readRing(raw: unknown, vertices: (CityPoint | null)[]): CityPoint[] | n
   return points;
 }
 
+/** What a surface geometry's faces are read from, and where they go. */
+interface FaceSource {
+  semantics: unknown[];
+  appearance: Appearance;
+  vertices: (CityPoint | null)[];
+  out: CityFace[];
+  dropped: { shortRings: number };
+}
+
+/** The values alongside a geometry's boundaries, nested as they are. */
+interface FaceValues {
+  semantic: unknown;
+  material: unknown;
+  texture: unknown;
+}
+
 /**
  * Collect the faces of `boundaries`, surfaces nested `depth` levels deep, with
- * their semantic `values` alongside. Returns false when the nesting or an index
- * is invalid. Rings too short to enclose anything, and faces without rings, are
- * left out and tallied.
+ * their semantic values, material indices and texture values alongside.
+ * Returns false when the nesting or an index is invalid. Rings too short to
+ * enclose anything, and faces without rings, are left out and tallied.
  */
 function readFaces(
   boundaries: unknown,
-  values: unknown,
+  values: FaceValues,
   depth: number,
-  semantics: unknown[],
-  vertices: (CityPoint | null)[],
-  out: CityFace[],
-  dropped: { shortRings: number },
+  source: FaceSource,
 ): boolean {
   if (!Array.isArray(boundaries)) return false;
+  const { semantics, appearance, vertices, out, dropped } = source;
+  const at = (list: unknown, index: number): unknown =>
+    Array.isArray(list) ? list[index] : undefined;
   return boundaries.every((part, index) => {
-    const value: unknown = Array.isArray(values) ? values[index] : undefined;
-    if (depth > 0) return readFaces(part, value, depth - 1, semantics, vertices, out, dropped);
+    const value = at(values.semantic, index);
+    // A single material index applies to everything below it.
+    const material = Array.isArray(values.material) ? values.material[index] : values.material;
+    const texture = at(values.texture, index);
+    if (depth > 0) {
+      return readFaces(part, { semantic: value, material, texture }, depth - 1, source);
+    }
     if (!Array.isArray(part)) return false;
     const rings: CityPoint[][] = [];
     for (const raw of part) {
@@ -270,29 +442,38 @@ function readFaces(
     }
     // A ring of fewer than three points encloses nothing; without its exterior
     // ring, neither does the face.
-    const closed = rings.filter((ring) => ring.length >= 3);
-    dropped.shortRings += rings.length ? rings.length - closed.length : 1;
+    const kept = rings
+      .map((ring, position) => ({ ring, points: ring.length, position }))
+      .filter(({ points }) => points >= 3);
+    dropped.shortRings += rings.length ? rings.length - kept.length : 1;
     if (!rings[0] || rings[0].length < 3) return true;
     const semantic = typeof value === "number" ? semantics[value] : undefined;
+    const skin = readFaceTexture(texture, kept, appearance);
     out.push({
-      rings: closed,
+      rings: kept.map(({ ring }) => ring),
       semantic: isRecord(semantic) && typeof semantic.type === "string" ? semantic.type : null,
+      color: typeof material === "number" ? (appearance.colors[material] ?? null) : null,
+      ...(skin ? { texture: skin } : {}),
     });
     return true;
   });
 }
 
-/** A geometry as read, and whether some of its rings had to be left out. */
+/** A geometry as read, and whether some of its rings or lines had to be left out. */
 interface ReadGeometry {
   geometry: CityGeometry;
   incomplete: boolean;
 }
 
 /**
- * A surface or solid geometry's faces, or null when it can't be read or has no
- * face to draw.
+ * A surface or solid geometry's faces, or null when it isn't one, can't be read
+ * or has no face to draw.
  */
-function readSurfaces(geometry: Json, vertices: (CityPoint | null)[]): ReadGeometry | null {
+function readSurfaces(
+  geometry: Json,
+  vertices: (CityPoint | null)[],
+  appearance: Appearance,
+): ReadGeometry | null {
   const type = geometry.type as string;
   if (!Object.hasOwn(SURFACE_DEPTH, type)) return null;
   const semantics = isRecord(geometry.semantics) ? geometry.semantics : {};
@@ -300,54 +481,93 @@ function readSurfaces(geometry: Json, vertices: (CityPoint | null)[]): ReadGeome
   const dropped = { shortRings: 0 };
   const read = readFaces(
     geometry.boundaries,
-    semantics.values,
+    {
+      semantic: semantics.values,
+      material: materialValues(geometry, appearance),
+      texture: themeEntry(geometry.texture, appearance.textureTheme)?.values,
+    },
     SURFACE_DEPTH[type],
-    Array.isArray(semantics.surfaces) ? semantics.surfaces : [],
-    vertices,
-    faces,
-    dropped,
+    {
+      semantics: Array.isArray(semantics.surfaces) ? semantics.surfaces : [],
+      appearance,
+      vertices,
+      out: faces,
+      dropped,
+    },
   );
   if (!read || faces.length === 0) return null;
-  const lod = geometry.lod;
   return {
-    geometry: {
-      lod: typeof lod === "string" || typeof lod === "number" ? String(lod) : null,
-      faces,
-    },
+    geometry: { lod: readLod(geometry), faces, lines: [], points: [] },
     incomplete: dropped.shortRings > 0,
   };
 }
 
-/** A read template, with how many points one instance of it places. */
-interface ReadTemplate extends ReadGeometry {
-  points: number;
+function readLod({ lod }: Json): string | null {
+  return typeof lod === "string" || typeof lod === "number" ? String(lod) : null;
 }
 
-/** A template's faces, or null when the index names no readable surface geometry. */
+/** Any geometry but an instance, or null when it can't be read or draws nothing. */
+function readGeometry(
+  geometry: Json,
+  vertices: (CityPoint | null)[],
+  appearance: Appearance,
+): ReadGeometry | null {
+  const lod = readLod(geometry);
+  if (geometry.type === "MultiPoint") {
+    const points = readRing(geometry.boundaries, vertices);
+    if (!points?.length) return null;
+    return { geometry: { lod, faces: [], lines: [], points }, incomplete: false };
+  }
+  if (geometry.type === "MultiLineString") {
+    if (!Array.isArray(geometry.boundaries)) return null;
+    const lines: CityPoint[][] = [];
+    for (const raw of geometry.boundaries) {
+      const line = readRing(raw, vertices);
+      if (!line) return null;
+      // A single point draws no line.
+      if (line.length > 1) lines.push(line);
+    }
+    if (lines.length === 0) return null;
+    return {
+      geometry: { lod, faces: [], lines, points: [] },
+      incomplete: lines.length < geometry.boundaries.length,
+    };
+  }
+  return readSurfaces(geometry, vertices, appearance);
+}
+
+/** A read template, with how many points one instance of it places. */
+interface ReadTemplate extends ReadGeometry {
+  size: number;
+}
+
+/** A template as read, or null when the index names no readable geometry. */
 function readTemplate(index: unknown, templates: Templates): ReadTemplate | null {
   if (!Number.isInteger(index)) return null;
   const key = index as number;
   let read = templates.read.get(key);
   if (read === undefined) {
     const shape = templates.shapes[key];
-    const surfaces =
+    const found =
       isRecord(shape) && typeof shape.type === "string"
-        ? readSurfaces(shape, templates.vertices)
+        ? readGeometry(shape, templates.vertices, templates.appearance)
         : null;
-    read = surfaces && {
-      ...surfaces,
-      points: surfaces.geometry.faces.reduce(
-        (sum, face) => sum + face.rings.reduce((points, ring) => points + ring.length, 0),
-        0,
-      ),
-    };
+    read = found && { ...found, size: pointCount(found.geometry) };
     templates.read.set(key, read);
   }
   return read;
 }
 
+/** How many points a geometry holds. */
+function pointCount({ faces, lines, points }: CityGeometry): number {
+  return [...faces.flatMap((face) => face.rings), ...lines].reduce(
+    (sum, line) => sum + line.length,
+    points.length,
+  );
+}
+
 /**
- * A geometry instance's faces: its template transformed by its row-major 4x4
+ * A geometry instance: its template transformed by its row-major 4x4
  * matrix and moved to its reference point. The level of detail is the
  * template's. Null when it can't be placed.
  */
@@ -371,10 +591,10 @@ function readInstance(
     return null;
   }
   const template = readTemplate(instance.template, templates);
-  if (!template || template.points > templates.budget) return null;
-  const { lod, faces } = template.geometry;
+  if (!template || template.size > templates.budget) return null;
+  const { lod, faces, lines, points } = template.geometry;
   // Spent even if the placement overflows below: the work is what is bounded.
-  templates.budget -= template.points;
+  templates.budget -= template.size;
   const m = matrix as number[];
   let finite = true;
   let beyondDegrees = false;
@@ -389,13 +609,18 @@ function readInstance(
     beyondDegrees ||= !looksGeographic(point);
     return point;
   };
-  const placed = faces.map((face) => ({
-    semantic: face.semantic,
-    rings: face.rings.map((ring) => ring.map(place)),
-  }));
+  const placed = {
+    lod,
+    faces: faces.map((face) => ({
+      ...face,
+      rings: face.rings.map((ring) => ring.map(place)),
+    })),
+    lines: lines.map((line) => line.map(place)),
+    points: points.map(place),
+  };
   if (!finite) return null;
   templates.beyondDegrees ||= beyondDegrees;
-  return { geometry: { lod, faces: placed }, incomplete: template.incomplete };
+  return { geometry: placed, incomplete: template.incomplete };
 }
 
 function readObject(
@@ -411,14 +636,10 @@ function readObject(
       skipped.invalidGeometries += 1;
       continue;
     }
-    if (geometry.type === "MultiPoint" || geometry.type === "MultiLineString") {
-      skipped.pointsAndLines += 1;
-      continue;
-    }
     const instance = geometry.type === "GeometryInstance";
     const read = instance
       ? readInstance(geometry, vertices, templates)
-      : readSurfaces(geometry, vertices);
+      : readGeometry(geometry, vertices, templates.appearance);
     if (!read) {
       if (instance) skipped.instances += 1;
       else skipped.invalidGeometries += 1;
@@ -463,12 +684,15 @@ export function parseCityJson(text: string): CityJsonModel {
   const vertices = readVertices(document.vertices, document.transform);
   const skipped: CityJsonSkipped = {
     instances: 0,
-    pointsAndLines: 0,
     invalidObjects: 0,
     invalidGeometries: 0,
-    appearance: isRecord(document.appearance) && Object.keys(document.appearance).length > 0,
+    textures:
+      isRecord(document.appearance) &&
+      Array.isArray(document.appearance.textures) &&
+      document.appearance.textures.length > 0,
   };
-  const templates = readTemplates(document["geometry-templates"]);
+  const appearance = readAppearance(document.appearance);
+  const templates = readTemplates(document["geometry-templates"], appearance);
   const objects: CityObject[] = [];
   for (const [id, raw] of Object.entries(document.CityObjects)) {
     if (!isRecord(raw)) {
@@ -485,6 +709,7 @@ export function parseCityJson(text: string): CityJsonModel {
         ? metadata.referenceSystem.trim()
         : null,
     objects,
+    ...(appearance.textures.some(Boolean) ? { textures: appearance.textures } : {}),
     coordinatesLookGeographic:
       vertices.some(Boolean) &&
       vertices.every((vertex) => !vertex || looksGeographic(vertex)) &&
