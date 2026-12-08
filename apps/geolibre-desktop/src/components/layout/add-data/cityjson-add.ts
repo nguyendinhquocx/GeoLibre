@@ -18,6 +18,11 @@ import {
   type CityJsonModel,
   CITYJSON_MAX_BYTES,
 } from "../../../lib/cityjson";
+import {
+  readArchiveImages,
+  readArchiveModel,
+  type CityTextureImages,
+} from "../../../lib/city-model-zip";
 import { parseCityGml } from "../../../lib/citygml";
 import { orientCityGml } from "../../../lib/citygml-crs";
 import {
@@ -36,16 +41,37 @@ export function cityLayerName(path: string, fallback: string): string {
   return layerNameFromPath(path, fallback).replace(/\.city$/i, "") || fallback;
 }
 
-/** Read a CityJSON or CityGML document, with its errors translated. */
-export async function readCityModel(text: string, t: TFunction): Promise<CityJsonModel> {
+/** Run a read, with a city model error turned into its translated message. */
+function translated<T>(read: () => T, t: TFunction): T {
   try {
-    // A CityGML model keeps the file's axis order here: the order to use
-    // depends on the coordinate system in effect, known only when it is added.
-    return /^\uFEFF?\s*</.test(text) ? parseCityGml(text) : parseCityJson(text);
+    return read();
   } catch (error) {
     if (error instanceof CityJsonError) throw new Error(t(`addData.cityjson.error.${error.code}`));
     throw error;
   }
+}
+
+/** Read a CityJSON or CityGML document, with its errors translated. */
+export async function readCityModel(text: string, t: TFunction): Promise<CityJsonModel> {
+  // A CityGML model keeps the file's axis order here: the order to use
+  // depends on the coordinate system in effect, known only when it is added.
+  return translated(
+    () => (/^\uFEFF?\s*</.test(text) ? parseCityGml(text) : parseCityJson(text)),
+    t,
+  );
+}
+
+/**
+ * Read the city model in a ZIP archive, and the images its faces use, with
+ * the errors translated.
+ */
+export async function readCityArchive(
+  bytes: Uint8Array,
+  t: TFunction,
+): Promise<{ model: CityJsonModel; images: CityTextureImages }> {
+  const { entry, text } = translated(() => readArchiveModel(bytes, CITYJSON_MAX_BYTES), t);
+  const model = await readCityModel(text, t);
+  return { model, images: translated(() => readArchiveImages(bytes, entry, model), t) };
 }
 
 export interface CityJsonLayers {
@@ -106,9 +132,23 @@ export async function buildCityJsonLayers(
     );
     layers.push({ ...base, style: { ...base.style, ...style }, geojson, sourcePath: path });
   }
-  const warnings = cityJsonNotices(model.skipped, built).map(({ kind, count }) =>
+  // With a ZIP, what its images leave out is counted instead.
+  const skipped = { ...model.skipped, textures: model.skipped.textures && !options.images };
+  const warnings = cityJsonNotices(skipped, built).map(({ kind, count }) =>
     t(`addData.cityjson.warning.${kind}`, { count }),
   );
+  // The images of a ZIP that could not be read, which the notice above doesn't tell.
+  if (options.images && options.display === "surfaces" && options.textures !== false) {
+    const counts = {
+      missing: options.images.missing,
+      omitted: options.images.omitted + built.texturesOmitted,
+    };
+    for (const kind of ["missing", "omitted"] as const) {
+      if (counts[kind]) {
+        warnings.push(t(`addData.cityjson.warning.${kind}Textures`, { count: counts[kind] }));
+      }
+    }
+  }
   return { layers, warnings };
 }
 
@@ -146,12 +186,13 @@ export function zoomToCityLayers(layers: GeoLibreLayer[], map: MapEngine | null)
   if (bounds) map?.fitBounds(bounds);
 }
 
-/** A dropped CityJSON file. */
+/** A dropped CityJSON file, or a ZIP holding one. */
 export interface DroppedCityJson {
   path: string;
   /** The size in bytes when it can be known without reading the file. */
   size: () => number | undefined | Promise<number | undefined>;
-  read: () => Promise<string>;
+  /** The document's text, or a ZIP's bytes. */
+  read: () => Promise<string | Uint8Array>;
 }
 
 /**
@@ -185,13 +226,23 @@ export async function importCityJsonDrops(
       const tooLarge = () => new Error(t("addData.cityjson.error.tooLarge"));
       // Before reading when the size is known, so an oversized file never reaches memory.
       if (((await file.size()) ?? 0) > CITYJSON_MAX_BYTES) throw tooLarge();
-      const text = await file.read();
-      if (exceedsByteLimit(text, CITYJSON_MAX_BYTES)) throw tooLarge();
+      const data = await file.read();
+      if (
+        typeof data === "string"
+          ? exceedsByteLimit(data, CITYJSON_MAX_BYTES)
+          : data.byteLength > CITYJSON_MAX_BYTES
+      ) {
+        throw tooLarge();
+      }
       const name = cityLayerName(file.path, t("addData.cityjson.defaultName"));
+      const { model, images } =
+        typeof data === "string"
+          ? { model: await readCityModel(data, t), images: undefined }
+          : await readCityArchive(data, t);
       const { layers, warnings } = await buildCityJsonLayers(
-        await readCityModel(text, t),
+        model,
         { path: file.path, name, t },
-        { display: "surfaces" },
+        { display: "surfaces", images },
       );
       if (replaced()) return 0;
       for (const layer of layers) useAppStore.getState().addLayer(layer);

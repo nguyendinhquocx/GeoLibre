@@ -783,6 +783,7 @@ function readTexCoordList(
 
 /**
  * The images and textured rings of the first theme's `ParameterizedTexture`s.
+ * Every image of that theme is kept, whether or not a ring takes it.
  * A texture for back faces only is left out, as are generated coordinates
  * (`TexCoordGen`) and georeferenced textures.
  */
@@ -797,7 +798,7 @@ function readTextures(
   for (const { theme, element } of found) {
     const image = childText(element, "imageURI");
     if (theme !== found[0].theme || isBackOnly(element) || !image) continue;
-    const wrap = childText(element, "wrapMode") ?? null;
+    const wrap = childText(element, "wrapMode") || null;
     const key = JSON.stringify([image, wrap]);
     let index = indices.get(key);
     if (index === undefined) {
