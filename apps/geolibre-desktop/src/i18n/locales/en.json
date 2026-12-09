@@ -6258,6 +6258,27 @@
     "groupIndices": "Indices",
     "renderNeedsMapLibre": "Renderings need the MapLibre renderer.",
     "renderMissingBand": "This item has no band called {{name}}.",
+    "selectAll": "Select all",
+    "selectResult": "Select {{title}}",
+    "selectedCount": "{{count}} selected",
+    "bulkAdd": "Add selected",
+    "bulkAddHint": "Add one asset of every selected item to the map",
+    "bulkAddProgress": "Adding {{done}} of {{total}}…",
+    "bulkAdded_one": "Added {{count}} asset to the map.",
+    "bulkAdded_other": "Added {{count}} assets to the map.",
+    "bulkFailed": "Failed: {{names}}.",
+    "bulkSkipped_one": "Skipped {{count}} selected item without a usable asset.",
+    "bulkSkipped_other": "Skipped {{count}} selected items without a usable asset.",
+    "downloadAsset": "Asset to download",
+    "downloadToFolder": "Download to folder…",
+    "downloadUnsupported": "Downloading to a folder needs the desktop app, Chrome or Edge.",
+    "parallelDownloads": "Parallel downloads",
+    "downloadProgress": "Downloading: {{done}} of {{total}} file(s), {{percent}}%",
+    "downloadDone_one": "Downloaded {{count}} file to {{folder}}.",
+    "downloadDone_other": "Downloaded {{count}} files to {{folder}}.",
+    "downloadCancelled_one": "Download cancelled. {{count}} file was saved.",
+    "downloadCancelled_other": "Download cancelled. {{count}} files were saved.",
+    "cancelDownload": "Cancel download",
     "sortLabel": "Sort by date",
     "sortDefault": "Server default",
     "sortNewest": "Newest first",
@@ -9488,7 +9509,11 @@
             },
             "scale": {
               "label": "Reflectance scale",
-              "description": "Multiplier converting pixel values to reflectance (0–1). Leave at 1 for normalized-difference indices; set it for EVI/SAVI on integer-DN imagery (e.g. 0.0001 for Sentinel-2 L2A)."
+              "description": "Converts pixel values to reflectance (0–1): reflectance = scale × value + offset. Leave at 1, with the offset at 0, for data already in reflectance. Raw Sentinel-2 L1C/L2A: 0.0001. Landsat Collection 2 Level-2: 0.0000275."
+            },
+            "offset": {
+              "label": "Reflectance offset",
+              "description": "Added after the scale, in reflectance units (set the scale too). It does not cancel in a ratio, so NDVI needs it as well. Raw Sentinel-2 at processing baseline 04.00 or later (N0400 and up in the product name, which includes every scene acquired since 25 January 2022): -0.1; older baselines: 0. Landsat Collection 2 Level-2: -0.2."
             }
           }
         },
