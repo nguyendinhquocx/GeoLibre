@@ -78,6 +78,7 @@ import { isDesktopRuntime } from "./is-mobile";
 import { fetchNativeWithWebviewFallback } from "./native-fetch-fallback";
 import { fetchUrlBytes } from "./native-http";
 import { nativeWmsTileUrl } from "./native-wms-url";
+import { isNativeS3MediaUrl } from "./tauri-s3-media";
 import { openExternalLink } from "./open-external";
 import type { pluginCredentialHost } from "./plugin-credentials";
 import { createPluginLayerGroupActions } from "./plugin-layer-groups";
@@ -181,6 +182,13 @@ export interface AppApiHost extends Pick<
   onTimelineChange: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["onTimelineChange"]>;
   setTimelineTime: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineTime"]>;
   setTimelinePlaying: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelinePlaying"]>;
+  /** Take the owner plugin id as a trailing argument, which the plugin manager's scope injects. */
+  setTimelineRange: (
+    range: Parameters<NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineRange"]>>[0],
+    ownerPluginId?: string,
+  ) => boolean;
+  clearTimelineRange: (ownerPluginId?: string) => boolean;
+  setTimelineGranularity: NonNullable<GeoLibrePlugins.GeoLibreAppAPI["setTimelineGranularity"]>;
   /**
    * Sets one plugin's layers on the shared interleaved deck.gl overlay (see
    * `plugins/shared-deck-overlay`), creating the overlay through `app` on first use.
@@ -683,6 +691,9 @@ export function createAppAPI(
     onTimelineChange: host.onTimelineChange,
     setTimelineTime: host.setTimelineTime,
     setTimelinePlaying: host.setTimelinePlaying,
+    setTimelineRange: host.setTimelineRange,
+    clearTimelineRange: host.clearTimelineRange,
+    setTimelineGranularity: host.setTimelineGranularity,
     // The host's concrete impl takes the owner id as a trailing argument, which
     // the plugin manager's per-plugin scope injects (see scopeAppToPlugin).
     setDeckLayers: ((layers, ownerPluginId?: string) => {
@@ -805,6 +816,13 @@ export function createAppAPI(
         // await a single download, so an unbounded fetch would hold all of them
         // pending, which is why each attempt is bounded at all.
         const budget = () => AbortSignal.timeout(VECTOR_DOWNLOAD_TIMEOUT_SECS * 1000);
+        if (isNativeS3MediaUrl(url)) {
+          const response = await fetch(url, { signal: budget() });
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status} ${response.statusText}`);
+          }
+          return new File([await response.blob()], name);
+        }
         if (isTauriRuntime()) {
           try {
             const bytes = await fetchUrlBytes(url, {

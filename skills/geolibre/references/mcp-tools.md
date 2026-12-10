@@ -34,6 +34,7 @@ Pick by what the data **is**:
 | A Cesium Ion asset (tileset or imagery) | `add_cesium_ion_layer` | 3D globe only: pair it with `set_renderer` / `primaryRenderer: "cesium"`. `kind="imagery"` for imagery. |
 | A CZML (Cesium Language) dynamic scene: orbits, tracks, moving models | `add_czml_layer` | 3D globe only: `url` for a `.czml` document, or `data` for its packet array inline. The globe follows the document's `clock`. |
 | Native KML/KMZ with document styling | `add_cesium_kml_layer` | 3D globe only. Supply `url`, inline XML in `data`, or a KMZ data URL. Package local icons and overlays in KMZ for sharing. |
+| A WebSocket, SSE, MQTT, or OGC SensorThings stream configuration | `add_streaming_layer` | Persists the `streaming` config (trails, temporal window, geofences) and an initial GeoJSON snapshot; projects currently render the saved snapshot statically until live subscription startup is wired on project open. |
 | A Shapefile, GeoPackage, KML, CSV | Convert first | Read it with GeoPandas and pass GeoJSON to `add_geojson_layer`, or use the Python API's `Map.add_shp` / `Map.add_gpkg` / `Map.add_kml` / `Map.add_csv`. |
 
 Layers draw bottom-first. Every `add_*` takes an optional `index` (draw-order
@@ -117,6 +118,11 @@ add_3d_tiles_layer(path, name, url=None, ion_asset_id=None, altitude_offset=0, i
 add_cesium_ion_layer(path, name, asset_id, kind="3d-tiles", altitude_offset=0, index=None)
 add_czml_layer(path, name, url=None, data=None, index=None)
 add_cesium_kml_layer(path, name, url=None, data=None, index=None)
+add_streaming_layer(path, name, protocol, url, topic=None, entity_id_field=None,
+                    timestamp_field=None, trail_max_points=None,
+                    max_entities=None, temporal_window_ms=None,
+                    poll_interval_ms=None, geofences=None, style=None,
+                    index=None)
 ```
 
 - `add_geojson_layer(data=...)` takes an `http(s)` URL, a workspace file path,
@@ -441,16 +447,54 @@ Credential detection is name-based and heuristic; do not supply projects with
 secrets in custom fields or vendor-specific parameters. The server caps active
 previews at 64; closing one frees a slot, and abandoned sessions expire.
 
-### Export
+### Model Builder and app parameters
 
 ```text
+list_models(path)
+add_model(path, name, steps=None, graph=None, model_id=None, overwrite=False)
+remove_model(path, model)
+list_app_parameters(path)
+add_app_parameter(path, param_id, param_type, label=None, description=None,
+                  value=None, default_value=None, min_value=None,
+                  max_value=None, step=None, unit=None, options=None,
+                  min_date=None, max_date=None, overwrite=False)
+set_app_parameters(path, parameters)
+remove_app_parameter(path, param_id)
+```
+
+- `add_model` saves a reusable Model Builder pipeline (`steps` linear chain and/or
+  directed `graph` of `nodes` and `edges`). For input node `layerId` values, an
+  exact layer ID takes precedence over a matching layer name even when that name
+  uniquely identifies another layer; otherwise a unique layer name is resolved to
+  its layer id.
+- `add_app_parameter` / `set_app_parameters` author project-level reactive controls
+  (`number`, `select`, `boolean`, `date-range`, `aoi`) persisted under `appParameters`.
+
+### Validation, headless rendering, and export
+
+```text
+validate_project(path, strict=False, check_files=False)
+render_project_image(path, out_path=None, width=800, height=600, bbox=None,
+                     fmt=None, overwrite=False)
 export_html(path, out_path, title="GeoLibre Map", width="100%", height="800px",
             app_url=None, layout=None, theme=None, overwrite=False)
 ```
 
-Writes a standalone page that embeds the hosted GeoLibre viewer and injects the
-project into it. Credentials are stripped on the way out. `app_url` is a trust
-boundary — see the SKILL.
+- `validate_project` checks JSON object structure, non-empty layer ids and types
+  (not full project schema validation), inline GeoJSON FeatureCollection
+  structure and finite WGS84 coordinate values (not polygon closure or
+  topology), `derivedFrom` lineage edges and cycles (it does not inspect SQL
+  layers' `derivation.upstreamLayerIds`, so a passing result does not guarantee
+  the full reactive graph is cycle-free), credential leaks, and (with
+  `check_files=True`) local source files within the allowed workspace.
+- `render_project_image` renders a headless PNG, SVG, or GeoPDF via the pure-Python
+  renderer; PNG responses include an inline image block alongside metadata.
+  Omitting `out_path` writes the rendered PNG to a temporary file outside the
+  workspace, reads it back, and deletes the temporary directory (it does not
+  write into the workspace, though it does write a temporary file on disk).
+- `export_html` writes a standalone page that embeds the hosted GeoLibre viewer
+  and injects the project into it. Credentials are stripped on the way out.
+  `app_url` is a trust boundary (see the SKILL).
 
 ## Live desktop map
 
@@ -539,10 +583,56 @@ Jupyter Notebook relay does not carry them.
 `dark`, `fiord`) or an `http(s)` style URL. `live_add_geojson` confines a
 local path to the workspace, the same way `add_geojson_layer` does.
 
+## Tool hints
+
+Every tool sends MCP tool annotations, so a client knows what a call does
+before running it. A client may run read tools without asking and stop for
+the user's approval before a destructive one. Each tool is one of four kinds:
+
+- **Read** tools change nothing: `describe_project`, `validate_project`,
+  `show_map`, and the `list_*`, `get_*`, `live_list_*`, and `live_get_*`
+  tools.
+- **Add** tools add something and leave the rest alone, so the same call again
+  adds a second copy: the `add_*_layer` tools, `duplicate_layer`,
+  `add_legend`, and the `live_add_*` and `live_run_*` tools.
+- **Update** tools set or reset display settings in place; most are
+  idempotent (`set_view`, `set_basemap`, `style_layer`, `live_set_view`,
+  `live_set_style`, `live_set_visibility`), except `update_layer` and
+  `move_story_chapter`, which set `idempotentHint` to false.
+- **Destructive** tools can delete something, replace stored content,
+  overwrite a file, or run plugin code: the `remove_*` tools,
+  `live_remove_layer`, `set_plugin_state`, `set_app_parameters`, every tool
+  that takes `overwrite=True`, `live_set_plugin_active`, and
+  `live_call_plugin_tool`.
+
+When an add call times out or its reply is lost, check the current state
+before running it again: `live_list_layers()` for the live map,
+`describe_project()` for project layers and controls, or the project file
+itself for fields `describe_project()` omits (such as `storymap.chapters` for
+`add_story_chapter` and top-level `widgets` for `add_dashboard_widget`). A
+timed-out `live_run_*` call (`live_run_algorithm`, `live_run_whitebox_tool`,
+`live_run_model_builder`) can still be running in the app even if no output
+layer appears in `live_list_layers()` yet, so check for completion in the app
+before retrying to avoid starting a second run. Check `describe_project()`
+before repeating `update_layer` (renaming by display name can match another
+layer case-insensitively on a retry), and inspect `storymap.chapters` in the
+project file before repeating `move_story_chapter` (by index, a retry moves
+whichever chapter is there next). A removal finds its target by id, name, or
+index when it runs, so the same call again can remove the next match: check
+the target state the same way before repeating one. Before a destructive call,
+tell the user
+what it will replace, and prefer the form that keeps data: a new path rather
+than `overwrite=True`, `merge=True` (the default) on `set_layer_metadata`, and
+`only_unclassified=True` (the default) on `prelabel_point_cloud`.
+
+Tools marked open-world reach the network while they run. The other tools that
+take a URL only store it, so a call that succeeds has not checked the URL: the
+app loads it when the project opens.
+
 ## Workspace rules
 
-- Writes are limited to `.json` (projects), `.html`/`.htm` (exports), and `.png`
-  (live map captures). A bare `.json` with no name is refused.
+- Writes are limited to `.json` (projects), `.html`/`.htm` (exports), `.png`
+  (live map captures), and `.png`/`.svg`/`.pdf` (headless renders). A bare `.json` with no name is refused.
 - Existing files are never replaced without `overwrite=True`.
 - A tool that edits an existing project first checks the file really is one.
 - Reads are capped at 256 MB per project file.

@@ -3,6 +3,7 @@
 
 import {
   DEFAULT_PROJECT_PREFERENCES,
+  type GeoArrowBatch,
   type GeoLibreLayer,
   type MapPreferences,
 } from "@geolibre/core";
@@ -83,7 +84,27 @@ export class MapControllerBase {
 
   protected layerIds: string[] = [];
 
+  /** Per-layer snapshot from the last completed sync, used to skip unchanged layers. */
+  protected syncedLayerSnapshots = new Map<
+    string,
+    {
+      layer: GeoLibreLayer;
+      beforeId: string | undefined;
+      geoarrow: GeoArrowBatch | undefined;
+      ellipsoidId: string;
+      zoom: number | undefined;
+      firstNativeLayerId: string | undefined;
+      lastNativeLayerId: string | undefined;
+    }
+  >();
+
+  protected syncedMapInstance: maplibregl.Map | null = null;
+
   protected styleReady = false;
+
+  protected resetLayerSyncCache(): void {
+    this.syncedLayerSnapshots.clear();
+  }
 
   protected controlVisibility: Record<BuiltInMapControl, boolean> = {
     ...DEFAULT_BUILT_IN_CONTROL_VISIBILITY,
@@ -128,9 +149,11 @@ export class MapControllerBase {
     return this.getBasemapStyleLayers().map((layer) => layer.id);
   }
 
-  protected getBasemapStyleLayers(): maplibregl.LayerSpecification[] {
+  protected getBasemapStyleLayers(
+    styleLayers?: readonly maplibregl.LayerSpecification[],
+  ): maplibregl.LayerSpecification[] {
     if (!this.isStyleReady() || !this.map) return [];
-    const map = this.map;
+    const layers = styleLayers ?? this.map.getStyle().layers ?? [];
 
     const userStyleLayerIds = new Set(
       this.syncedLayers.flatMap((layer) => this.getCandidateStyleLayers(layer).map(({ id }) => id)),
@@ -152,7 +175,7 @@ export class MapControllerBase {
     );
     const nonBasemapStyleLayerIds = new Set(NON_BASEMAP_STYLE_LAYER_IDS);
 
-    return (map.getStyle().layers ?? []).filter(
+    return layers.filter(
       (layer) =>
         !userStyleLayerIds.has(layer.id) &&
         !nonBasemapStyleLayerIds.has(layer.id) &&

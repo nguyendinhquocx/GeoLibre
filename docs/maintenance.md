@@ -475,6 +475,32 @@ placeholders (`{api-key}`, `{aws-region}`), so a new provider's placeholder is
 skipped instead of being fetched literally. Keep it that way rather than
 enumerating placeholder names.
 
+`isTransparentBasemapOverlay` (`packages/core/src/basemap-overlays.ts`) names the
+catalog's transparent overlays by category (`Labels`, `Traffic`, `Transport`) and
+by provider (`waymarkedtrails`), because the catalog has no opacity flag. A
+raster it misses counts as an opaque cover at full opacity: the MapLibre map
+hides the style's 3D buildings beneath it (`computeBasemapExtrusionOcclusion`,
+#3874), and the Maptoolkit logo hides over a Maptoolkit style that still shows.
+A full basemap it matches by mistake brings #3874 back under that basemap: the
+hidden buildings stay in the depth buffer and clip later 3D layers.
+
+`tests/basemap-overlays.test.ts` checks the list against the installed catalog
+in both directions:
+
+- Every raster the catalog marks as an overlay must match. The marks are the
+  `overlay` tag, a Google overlay session, and a description that calls the
+  tiles transparent.
+- Every raster that matches must carry the `overlay` tag or a Google overlay
+  session, or be on the test's `UNMARKED_OVERLAYS`, the overlays checked by
+  hand. A description doesn't count here, because a full basemap's could call
+  something transparent. A new untagged raster in the listed categories fails
+  until someone looks at its tiles, then lists it or changes the check.
+- Every id on `UNMARKED_OVERLAYS` must still be in the catalog, matched and
+  untagged. An untagged overlay moved to another category fails here.
+
+The test can't see an unmarked overlay outside the listed categories, so after
+a bump, look for those by hand.
+
 ### `maplibre-gl-vector` (`packages/plugins/package.json`)
 
 `MAX_VECTOR_BYTES` (`packages/plugins/src/plugins/remote-file-formats.ts`) copies
@@ -1217,6 +1243,49 @@ never from a local download, and update both files in the same PR.
 For a sidecar archive mirror, set `GEOLIBRE_UV_DOWNLOAD_BASE_URL` with the layout
 `<base>/<version>/<archive>`. The former `GEOLIBRE_UV_INSTALL_BASE_URL` setting
 is ignored with a warning because remote installer scripts are no longer used.
+
+### CRS registry (`apps/geolibre-desktop/src/data/crs-registry.json`)
+
+The coordinate system explorer (#3932) will read a generated catalog of the active
+geographic 2D and projected systems of EPSG and ESRI (names, projection
+methods, areas of use, bounding boxes). Nothing in it is written by hand:
+`scripts/gen-crs-registry.mjs` builds it from Terrio's CRS catalog, which Terrio
+itself derives from PROJ's database. The script reads the `crs.json` that the
+`terrio-crs` npm package ships, which is the only source: the package is a root
+`devDependency` pinned to an exact version, so a regeneration is reproducible,
+and the document records that version. `--source <file>` reads another
+`crs.json`.
+
+- **Refresh it** by bumping `terrio-crs` in the root `package.json`, running
+  `npm install` and `node scripts/gen-crs-registry.mjs`, then committing the
+  JSON. `--check` exits 1 when the committed JSON differs from a fresh build.
+- **What it keeps:** active (not deprecated) geographic 2D and projected
+  systems of EPSG and ESRI. A system the package does not list is not in the
+  explorer (for example ESRI:54099, Spilhaus, is absent from `terrio-crs`
+  0.3.2).
+- **Known data error:** `terrio-crs` 0.3.2 gives ESRI:102404 (UTM zone 4N, CORS96)
+  the area of use of zone 3N, so the "covers this point" filter misses it in
+  162°W-156°W ([opengeos/terrio#1593](https://github.com/opengeos/terrio/issues/1593)).
+  The file is not patched by hand: bump the package when that is fixed and
+  remove this note.
+- **`tests/crs-registry.test.ts`** pins a few well-known systems and the
+  invariants the explorer relies on (unique ids, sane boxes, a method for every
+  projected EPSG system), so a refresh that breaks one fails there.
+- **Keep the attribution** in [Acknowledgements](acknowledgements.md): EPSG data
+  is redistributed under IOGP's terms with that notice.
+  Every build also writes the notices to `licenses/crs-registry/` (the
+  `thirdPartyLicensePlugin` in `vite.config.ts` copies `NOTICE` and
+  `LICENSE-THIRD-PARTY.md` from the installed `terrio-crs`), so the attribution
+  travels with the data.
+- **Keep the data out of the service worker precache, and the code in it.** The JSON
+  (about 690 KB) is the `crs-registry-data` chunk (`manualChunks` in `vite-chunking.ts`),
+  and `vite.config.ts` ignores `**/crs-registry-data-*.js`. The small `crs-registry-<hash>`
+  module holds the code `CrsField` imports statically, so it must stay precached. After
+  changing chunking, build and check that `dist/sw.js` lists the second and not the first.
+- **It is loaded on demand** (`loadCrsRegistry` in `lib/crs-registry.ts`), the
+  first time the explorer opens or a table list needs system names (`useCrsRegistry`),
+  and stays out of the startup bundle. Do not
+  import it statically.
 
 ## Shared dependency ranges
 

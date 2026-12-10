@@ -2,6 +2,7 @@ import { Button, Input, Label, Select } from "@geolibre/ui";
 import { FileUp } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { CrsField } from "../../../crs/CrsField";
 import { ResponseLimitError } from "../../../../lib/bounded-response";
 import { isZipData, type CityTextureImages } from "../../../../lib/city-model-zip";
 import { CITYJSON_MAX_BYTES, exceedsByteLimit, type CityJsonModel } from "../../../../lib/cityjson";
@@ -12,6 +13,7 @@ import {
   openLocalDataFileWithFallback,
 } from "../../../../lib/file-io/file-dialogs";
 import {
+  addCityLayers,
   buildCityJsonLayers,
   cityLayerName,
   notifyCityJsonWarnings,
@@ -49,6 +51,9 @@ export function CityJsonSource() {
   const [lod, setLod] = useState("");
   const [materials, setMaterials] = useState(true);
   const [textures, setTextures] = useState(true);
+  // "" is the file's own choice (the first theme of its materials and of its textures);
+  // else the place of the theme in the model's `themes`, whose unnamed one is "".
+  const [theme, setTheme] = useState("");
   // True from choosing a file until it is read: it can take seconds.
   const [reading, setReading] = useState(false);
   // The dialog renders on every progress step: walk the model once.
@@ -79,6 +84,7 @@ export function CityJsonSource() {
       setLod("");
       setMaterials(true);
       setTextures(true);
+      setTheme("");
       let read: { model: CityJsonModel; images?: CityTextureImages };
       if (result.data) {
         read = await readCityArchive(new Uint8Array(result.data), t);
@@ -155,6 +161,8 @@ export function CityJsonSource() {
         // A level left from another file must not apply to this one.
         lod: lods.includes(lod) ? lod : undefined,
         materials,
+        // Only a file chosen here has themes to pick from; "" is the default look.
+        theme: theme === "" ? undefined : selectedFile?.model.themes?.[Number(theme)],
         images,
         textures,
         crs: sourceCrs,
@@ -162,7 +170,13 @@ export function CityJsonSource() {
         onProgress: (done, total) => setProgress({ done, total }),
       },
     );
-    for (const layer of layers) source.shell.addLayer(layer, source.beforeLayer);
+    addCityLayers(
+      layers,
+      name,
+      (layer) => source.shell.addLayer(layer, source.beforeLayer),
+      source.shell.targetGroupId,
+      source.beforeLayer,
+    );
     notifyCityJsonWarnings(name, warnings, t);
     zoomToCityLayers(layers, source.shell.mapControllerRef.current);
     source.shell.closeDialog();
@@ -317,13 +331,39 @@ export function CityJsonSource() {
           </label>
         ) : null}
 
+        {display === "surfaces" &&
+        mode === "file" &&
+        selectedFile?.model.themes &&
+        (materials || textures) ? (
+          <div className="space-y-1.5">
+            <Label htmlFor="cityjson-theme">{t("addData.cityjson.theme")}</Label>
+            <Select
+              id="cityjson-theme"
+              value={theme}
+              disabled={source.isSubmitting}
+              onChange={(event) => setTheme(event.target.value)}
+            >
+              <option value="">{t("addData.cityjson.themeDefault")}</option>
+              {selectedFile.model.themes.map((item, index) => (
+                <option key={item} value={String(index)}>
+                  {item || t("addData.cityjson.themeUnnamed")}
+                </option>
+              ))}
+            </Select>
+            <p className="text-xs text-muted-foreground">{t("addData.cityjson.themeHelp")}</p>
+          </div>
+        ) : null}
+
         <div className="space-y-1.5">
           <Label htmlFor="cityjson-crs">{t("addData.cityjson.crs")}</Label>
-          <Input
+          <CrsField
             id="cityjson-crs"
+            title={t("crsExplorer.title.sourceCrs")}
+            // EPSG only: the importer reads only EPSG codes.
+            constraint={{ authorities: ["EPSG"] }}
             value={sourceCrs}
             placeholder={selectedFile?.model.referenceSystem ?? "EPSG:28992"}
-            onChange={(event) => setSourceCrs(event.target.value)}
+            onChange={setSourceCrs}
           />
           <p className="text-xs text-muted-foreground">{t("addData.cityjson.crsHelp")}</p>
         </div>
