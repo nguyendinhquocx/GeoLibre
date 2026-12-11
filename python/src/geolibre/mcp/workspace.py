@@ -32,6 +32,22 @@ IMAGE_SUFFIXES = (".png",)
 #: Extensions the server will write a headless rendered map to.
 RENDER_SUFFIXES = (".png", ".svg", ".pdf")
 
+#: Extensions the server will write a converted vector dataset to.
+#: Plain ``.json`` is omitted so dataset conversion cannot overwrite arbitrary
+#: workspace JSON files or ``.geolibre.json`` projects; use ``.geojson``.
+DATASET_SUFFIXES = (
+    ".geojson",
+    ".ndjson",
+    ".geojsonl",
+    ".csv",
+    ".tsv",
+    ".parquet",
+    ".geoparquet",
+    ".fgb",
+    ".gpkg",
+    ".shp",
+)
+
 
 class WorkspaceError(ValueError):
     """A path was outside the workspace, or otherwise not writable."""
@@ -134,8 +150,11 @@ class Workspace:
                 f"Refusing to write {target.name}: expected a file ending in "
                 f"{' or '.join(suffixes)}."
             )
-        if target.exists() and not overwrite:
-            raise WorkspaceError(f"{target} already exists. Pass overwrite=true to replace it.")
+        if target.exists():
+            if target.is_dir():
+                raise WorkspaceError(f"{target} is a directory; refusing to overwrite it.")
+            if not overwrite:
+                raise WorkspaceError(f"{target} already exists. Pass overwrite=true to replace it.")
         return target
 
 

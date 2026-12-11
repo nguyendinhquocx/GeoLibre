@@ -23,6 +23,7 @@ from geolibre_server.vector_ops import MAX_FEATURES as MAX_LAYER_FEATURES
 from geolibre_server.workers import load_worker_source, worker_path
 
 from . import conversion
+from .fs_sandbox import is_sandbox_confined, is_within_roots, pinned_working_directory
 from .job_manager import JobManager
 from .runtime import (
     RUNTIME_CATALOG_TIMEOUT_SECS,
@@ -690,10 +691,10 @@ def _ensure_within_roots(path_value: str) -> None:
         HTTPException: 403 when a root allowlist is configured and the resolved
             path lies outside every allowlisted root.
     """
-    # _is_within_roots returns True when no allowlist is configured, so this is a
+    # is_within_roots returns True when no allowlist is configured, so this is a
     # no-op on desktop and only confines paths in the Docker/web build.
     try:
-        within_roots = conversion._is_within_roots(Path(path_value).expanduser())
+        within_roots = is_within_roots(Path(path_value).expanduser())
     except ValueError as error:
         # e.g. an embedded NUL byte makes Path.resolve() raise; reject with a 403
         # rather than letting it surface as an uncaught 500.
@@ -751,34 +752,14 @@ def _split_multi_paths(value: str) -> list[str]:
 
 
 def _pinned_working_directory(absolute_paths: list[str]) -> str:
-    """Choose the root to pin the non-batch subprocess cwd to.
-
-    Prefer the active tenant workspace when tenant confinement is configured,
-    otherwise the allowlisted root that already contains one of the run's
-    (validated) absolute path arguments, falling back to the first root.
-    """
-    from .tenant import is_tenant_workspaces_configured, tenant_workspace_root
-
-    if is_tenant_workspaces_configured():
-        tenant_root = tenant_workspace_root()
-        if tenant_root is None:
-            raise HTTPException(
-                status_code=403,
-                detail="Path is outside the allowed processing directories",
-            )
-        tenant_root.mkdir(parents=True, exist_ok=True)
-        return str(tenant_root)
-    for path in absolute_paths:
-        resolved = Path(path).expanduser().resolve()
-        for root in conversion._CONVERSION_ROOTS:
-            if resolved == Path(root) or resolved.is_relative_to(root):
-                return root
-    return conversion._CONVERSION_ROOTS[0]
+    """Choose the root to pin the non-batch subprocess cwd to."""
+    return pinned_working_directory(absolute_paths)
 
 
 def _prepare_arguments(
     request: WhiteboxRunRequest,
     temp_paths: list[Path],
+    generated_output_paths: list[Path] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Prepare a Whitebox JSON argument payload from a run request.
 
@@ -841,7 +822,10 @@ def _prepare_arguments(
     for name, spec in specs.items():
         kind = str(spec.get("kind") or "")
         if kind.endswith("_out") and not args.get(name) and not working_directory:
-            args[name] = _default_output_path(request.tool_id, name, kind)
+            default_path = _default_output_path(request.tool_id, name, kind)
+            args[name] = default_path
+            if generated_output_paths is not None:
+                generated_output_paths.append(Path(default_path))
 
     # When a root allowlist is configured and this is not a batch run, pin the
     # subprocess working directory to an allowlisted root. Whitebox resolves a
@@ -853,9 +837,7 @@ def _prepare_arguments(
     # generated so their `not working_directory` condition still holds. The root
     # is chosen from the run's absolute paths (so multi-root deployments resolve
     # relative paths under the right root), falling back to the first root.
-    from .tenant import is_tenant_workspaces_configured
-
-    roots_confined = bool(conversion._CONVERSION_ROOTS) or is_tenant_workspaces_configured()
+    roots_confined = is_sandbox_confined()
     if working_directory is None and roots_confined:
         working_directory = _pinned_working_directory(absolute_paths)
 
@@ -924,15 +906,37 @@ def _extract_outputs(
     return outputs
 
 
-def _raster_output_paths(args: dict[str, Any], tool: dict[str, Any] | None) -> list[str]:
-    """Return existing filesystem paths declared as raster outputs."""
+def _raster_output_paths(
+    args: dict[str, Any],
+    tool: dict[str, Any] | None,
+    working_directory: str | None = None,
+    allowed_temp_paths: list[Path] | None = None,
+) -> list[str]:
+    """Return existing confined filesystem paths declared as raster outputs."""
+    allowed_temps: set[Path] = set()
+    for temp in allowed_temp_paths or ():
+        try:
+            allowed_temps.add(temp.resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
     paths: list[str] = []
     for param in (tool or {}).get("params", []):
         if not isinstance(param, dict) or str(param.get("kind") or "") != "raster_out":
             continue
         value = args.get(str(param.get("name") or ""))
-        if isinstance(value, str) and value.strip() and Path(value).is_file():
-            paths.append(value)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        resolved_str = _resolve_output_value(value, working_directory)
+        if not isinstance(resolved_str, str) or not resolved_str.strip():
+            continue
+        try:
+            resolved = Path(resolved_str).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved not in allowed_temps and not is_within_roots(resolved):
+            continue
+        if resolved.is_file():
+            paths.append(str(resolved))
     return paths
 
 
@@ -941,9 +945,14 @@ def _ensure_raster_outputs_are_cogs(
     tool: dict[str, Any] | None,
     on_message: Callable[[str], None],
     temp_paths: list[Path],
+    working_directory: str | None = None,
+    allowed_output_paths: list[Path] | None = None,
 ) -> None:
     """Convert striped Whitebox raster outputs to valid COGs in place."""
-    paths = _raster_output_paths(args, tool)
+    allowed_paths = [*temp_paths, *(allowed_output_paths or ())]
+    paths = _raster_output_paths(
+        args, tool, working_directory=working_directory, allowed_temp_paths=allowed_paths
+    )
     if not paths:
         return
     python = conversion._runtime_python()
@@ -1041,9 +1050,10 @@ def _raise_if_cancelled(job_id: str) -> None:
 def _run_job(job_id: str, request: WhiteboxRunRequest) -> None:
     """Run a Whitebox job in a background thread."""
     temp_paths: list[Path] = []
+    generated_output_paths: list[Path] = []
     try:
         _job_update(job_id, status="running")
-        args, working_directory = _prepare_arguments(request, temp_paths)
+        args, working_directory = _prepare_arguments(request, temp_paths, generated_output_paths)
         _raise_if_cancelled(job_id)
         session = create_runtime_session(
             include_pro=request.include_pro,
@@ -1063,6 +1073,8 @@ def _run_job(job_id: str, request: WhiteboxRunRequest) -> None:
             request.tool,
             lambda message: _append_job_message(job_id, message),
             temp_paths,
+            working_directory=working_directory,
+            allowed_output_paths=generated_output_paths,
         )
         _raise_if_cancelled(job_id)
         _job_update(
@@ -1269,16 +1281,16 @@ def whitebox_output(path: str):
         raise HTTPException(status_code=400, detail="Only JSON outputs can be read")
     if output_path not in _known_output_paths():
         raise HTTPException(status_code=403, detail="Path is not a known Whitebox output")
-    if conversion._CONVERSION_ROOTS:
+    if is_sandbox_confined():
         # Allow server-generated default outputs under the Whitebox temp dir as
-        # well as paths confined within GEOLIBRE_CONVERSION_ROOTS.
+        # well as paths confined within the active sandbox roots.
         default_temp_dir = Path(tempfile.gettempdir()) / "geolibre-whitebox"
         resolved_output = Path(output_path).resolve()
         in_default_tmp = (
             resolved_output == default_temp_dir.resolve()
             or resolved_output.is_relative_to(default_temp_dir.resolve())
         )
-        if not in_default_tmp and not conversion._is_within_roots(resolved_output):
+        if not in_default_tmp and not is_within_roots(resolved_output):
             raise HTTPException(
                 status_code=403, detail="Output path is outside the allowed directories"
             )

@@ -109,6 +109,8 @@ def _parse_wkt_geometry(wkt: str) -> dict[str, Any] | None:
         coords = [float(m.group(1)), float(m.group(2))]
         if m.group(3) is not None:
             coords.append(float(m.group(3)))
+        if not all(math.isfinite(c) for c in coords):
+            return None
         return {"type": "Point", "coordinates": coords}
     upper = wkt.strip().upper()
     if "(" not in wkt or ")" not in wkt:
@@ -208,8 +210,9 @@ def _read_tabular_geojson(
 
         for row_idx, row in enumerate(reader, start=2):
             geom: dict[str, Any] | None = None
-            if wkt_col and row.get(wkt_col):
-                geom = _parse_wkt_geometry(row[wkt_col])
+            raw_wkt = (row.get(wkt_col) or "").strip() if wkt_col else ""
+            if wkt_col and raw_wkt:
+                geom = _parse_wkt_geometry(raw_wkt)
                 if geom is None:
                     raise ValueError(
                         f"Unsupported or invalid WKT geometry at row {row_idx} "
@@ -217,7 +220,7 @@ def _read_tabular_geojson(
                     )
             elif (
                 wkt_col
-                and not (row.get(wkt_col) or "").strip()
+                and not raw_wkt
                 and (not lon_col or not (row.get(lon_col) or "").strip())
                 and (not lat_col or not (row.get(lat_col) or "").strip())
             ):
@@ -299,7 +302,14 @@ def _read_feature_collection(
 ) -> dict[str, Any]:
     if fmt == "geojson":
         loaded = json.loads(input_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Expected a GeoJSON object, got {type(loaded).__name__}.")
         if loaded.get("type") == "FeatureCollection":
+            raw_features = loaded.get("features")
+            if not isinstance(raw_features, list) or not all(
+                isinstance(feat, dict) for feat in raw_features
+            ):
+                raise ValueError("GeoJSON FeatureCollection 'features' must be a list of objects.")
             return loaded
         if loaded.get("type") == "Feature":
             return {"type": "FeatureCollection", "features": [loaded]}
@@ -310,6 +320,8 @@ def _read_feature_collection(
             for line in input_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+        if not all(isinstance(feat, dict) for feat in feats):
+            raise ValueError("NDJSON lines must each decode to a GeoJSON Feature object.")
         return {"type": "FeatureCollection", "features": feats}
     if fmt in ("csv", "tsv"):
         return _read_tabular_geojson(
@@ -329,10 +341,14 @@ def _read_feature_collection(
 
     if fmt == "geoparquet":
         gdf = gpd.read_parquet(input_path)
-    elif layer_name:
-        gdf = gpd.read_file(input_path, layer=layer_name)
     else:
-        gdf = gpd.read_file(input_path)
+        from .._datasets import safe_gdal_env
+
+        with safe_gdal_env():
+            if layer_name:
+                gdf = gpd.read_file(input_path, layer=layer_name)
+            else:
+                gdf = gpd.read_file(input_path)
     if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
         gdf = gdf.to_crs(epsg=4326)
     return json.loads(gdf.to_json())
@@ -361,9 +377,11 @@ def convert_dataset(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     if out_fmt == "geojson":
-        output_path.write_text(json.dumps(fc, indent=2), encoding="utf-8")
+        output_path.write_text(json.dumps(fc, indent=2, allow_nan=False), encoding="utf-8")
     elif out_fmt == "ndjson":
-        output_path.write_text("\n".join(json.dumps(f) for f in features) + "\n", encoding="utf-8")
+        output_path.write_text(
+            "\n".join(json.dumps(f, allow_nan=False) for f in features) + "\n", encoding="utf-8"
+        )
     elif out_fmt in ("csv", "tsv"):
         _write_tabular_geojson(fc, output_path, delimiter="\t" if out_fmt == "tsv" else ",")
     else:

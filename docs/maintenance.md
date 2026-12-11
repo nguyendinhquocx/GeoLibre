@@ -259,6 +259,17 @@ The cast hides upstream changes from TypeScript. After either deck.gl package is
 bumped, run `tests/arcgis-control-adapters.test.ts` and confirm the overlay still
 exposes `_props` with the initial `DeckProps` object.
 
+### `@deck.gl/core` and `@deck.gl/layers` — small city models drawn in meters
+
+`packages/plugins/src/plugins/deckgl-viz/local-frame.ts` inverts how deck.gl
+places `meter-offsets` positions (`unitsPerMeter` and the second-order
+`unitsPerMeter2` of `getDistanceScales`), and `elevation.ts` gives the layer a
+second id because `SolidPolygonLayer` chooses its preprojection only when it is
+created. After bumping deck.gl, run `tests/city-local-frame.test.ts`: it places
+offsets with `addMetersToLngLat` and imports the unexported
+`@deck.gl/layers/dist/solid-polygon-layer/polygon.js`, so a moved file fails it
+at the import.
+
 ### `@loaders.gl/tiles` (via `@deck.gl/geo-layers`) — tile cache cap
 
 `applyThreeDTilesTilesetMemoryLimit` (`packages/plugins/src/plugins/arcgis-i3s-tiles.ts`)
@@ -479,10 +490,12 @@ enumerating placeholder names.
 catalog's transparent overlays by category (`Labels`, `Traffic`, `Transport`) and
 by provider (`waymarkedtrails`), because the catalog has no opacity flag. A
 raster it misses counts as an opaque cover at full opacity: the MapLibre map
-hides the style's 3D buildings beneath it (`computeBasemapExtrusionOcclusion`,
-#3874), and the Maptoolkit logo hides over a Maptoolkit style that still shows.
-A full basemap it matches by mistake brings #3874 back under that basemap: the
-hidden buildings stay in the depth buffer and clip later 3D layers.
+hides the style's 3D buildings, labels, circles and heatmaps beneath it
+(`computeBasemapOcclusion`, #3874, #781), and the Maptoolkit logo hides over a
+Maptoolkit style that still shows. A full basemap it matches by mistake brings
+#3874 and #781 back under that basemap: the hidden buildings stay in the depth
+buffer and clip later 3D layers, and with terrain on the labels show through the
+raster at high zoom.
 
 `tests/basemap-overlays.test.ts` checks the list against the installed catalog
 in both directions:

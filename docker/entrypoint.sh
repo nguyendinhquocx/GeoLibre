@@ -39,6 +39,50 @@ case "$SIDECAR_DECISION" in
 esac
 AI_ENABLED=$(python -c 'import json; print(int(json.load(open("/usr/share/nginx/html/deployment.json")).get("ai", {}).get("enabled") is True))')
 
+# Behind a fronting TLS proxy $remote_addr is that proxy, which would collapse
+# every user into a single rate-limit bucket across /broker/, /sidecar/, /ai/,
+# and access logs. Parse GEOLIBRE_TRUSTED_PROXIES unconditionally (even when AI
+# is disabled) and write a server-level snippet included by nginx.conf. Trust
+# X-Forwarded-For only from explicitly listed proxy CIDRs; unset means trust
+# nobody. Each entry is parsed as a network before it reaches the config, so
+# nothing else can be smuggled into the generated directives.
+python -c '
+import ipaddress
+import os
+
+trusted = []
+for entry in os.environ.get("GEOLIBRE_TRUSTED_PROXIES", "").split(","):
+    entry = entry.strip()
+    if not entry:
+        continue
+    try:
+        trusted.append(str(ipaddress.ip_network(entry, strict=False)))
+    except ValueError:
+        raise SystemExit(
+            f"ERROR: GEOLIBRE_TRUSTED_PROXIES entry {entry!r} is not an IP address or CIDR."
+        )
+
+if trusted:
+    lines = [f"set_real_ip_from {entry};" for entry in trusted]
+    lines.append("real_ip_header X-Forwarded-For;")
+    lines.append("real_ip_recursive on;")
+    content = "\n".join(lines) + "\n"
+else:
+    content = "# Trusted proxy real-IP disabled (GEOLIBRE_TRUSTED_PROXIES not set).\n"
+
+fd = os.open("/etc/nginx/geolibre-real-ip.conf", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+try:
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+except Exception:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    raise
+'
+
 # Optional AI proxy. All three values are required together so merely setting a
 # model never embeds or enables ai.geolibre.app. GEOLIBRE_AI_URL is deliberately
 # restricted to the same-origin /ai route; the remote Worker URL and instance
@@ -69,13 +113,39 @@ if [ "$AI_ENABLED" = "1" ]; then
   python -c '
 import ipaddress
 import os
+import re
 from urllib.parse import urlsplit
+
+_HOST_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_NON_CANONICAL_TLD_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]*)$")
+
+
+def _is_valid_hostname(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        bare = host[:-1] if host.endswith(".") else host
+        if not bare or len(bare) > 253 or not _HOST_LABEL_RE.fullmatch(bare):
+            return False
+        last_label = bare.rsplit(".", 1)[-1]
+        return not _NON_CANONICAL_TLD_RE.fullmatch(last_label)
+
 
 upstream = os.environ["GEOLIBRE_AI_PROXY_URL"].rstrip("/")
 parsed = urlsplit(upstream)
+try:
+    port = parsed.port
+except ValueError:
+    raise SystemExit("ERROR: GEOLIBRE_AI_PROXY_URL has an invalid port.")
+host = (parsed.hostname or "").lower()
 if (
     parsed.scheme != "https"
-    or not parsed.hostname
+    or not _is_valid_hostname(host)
     or parsed.username
     or parsed.password
     or parsed.path not in ("", "/")
@@ -86,41 +156,27 @@ if (
         "ERROR: GEOLIBRE_AI_PROXY_URL must be an HTTPS origin without credentials, path, query, or fragment."
     )
 
-host = parsed.hostname
 # urlsplit strips the brackets from an IPv6 literal; Host and SNI need them back
 # or the generated header is ambiguous and nginx rejects the config.
 authority = f"[{host}]" if ":" in host else host
-host_header = authority if parsed.port is None else f"{authority}:{parsed.port}"
-
-# Behind a fronting TLS proxy $remote_addr is that proxy, which would collapse
-# every user into a single rate-limit bucket upstream. Trust X-Forwarded-For
-# only from explicitly listed proxy CIDRs; unset means trust nobody. Each entry
-# is parsed as a network before it reaches the config, so nothing else can be
-# smuggled into the generated directives.
-trusted = []
-for entry in os.environ.get("GEOLIBRE_TRUSTED_PROXIES", "").split(","):
-    entry = entry.strip()
-    if not entry:
-        continue
-    try:
-        trusted.append(str(ipaddress.ip_network(entry, strict=False)))
-    except ValueError:
-        raise SystemExit(
-            f"ERROR: GEOLIBRE_TRUSTED_PROXIES entry {entry!r} is not an IP address or CIDR."
-        )
-real_ip = "".join(f"    set_real_ip_from {entry};\n" for entry in trusted)
-if real_ip:
-    real_ip += "    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;\n"
+host_header = authority if port is None else f"{authority}:{port}"
+normalized_upstream = f"https://{host_header}"
 
 token = os.environ["GEOLIBRE_AI_PROXY_TOKEN"]
 config = f"""
 location ^~ /ai/ {{
-{real_ip}
+    default_type application/json;
+    if ($geolibre_csrf_blocked = 1) {{
+        return 403 \x27{{"detail":"Cross-site request blocked"}}\x27;
+    }}
     client_max_body_size 10m;
-    proxy_pass {upstream}/;
+    proxy_pass {normalized_upstream}/;
     proxy_http_version 1.1;
     proxy_ssl_server_name on;
     proxy_ssl_name {host};
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    proxy_ssl_verify_depth 3;
     proxy_set_header Host {host_header};
     proxy_set_header Authorization "";
     proxy_set_header Origin "";
@@ -132,13 +188,27 @@ location ^~ /ai/ {{
     proxy_read_timeout 600s;
 }}
 """
-open("/etc/nginx/geolibre-ai-proxy.conf", "w").write(config)
+fd = os.open("/etc/nginx/geolibre-ai-proxy.conf", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+try:
+    os.fchmod(fd, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(config)
+except Exception:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    raise
 '
-  chmod 640 "$AI_PROXY_CONF"
   echo "Authenticated AI proxy enabled at /ai."
 else
   cat > "$AI_PROXY_CONF" <<'EOF'
-location ^~ /ai {
+location = /ai {
+    types {}
+    default_type application/json;
+    return 403 '{"detail":"AI disabled by deployment policy"}';
+}
+location ^~ /ai/ {
     types {}
     default_type application/json;
     return 403 '{"detail":"AI disabled by deployment policy"}';

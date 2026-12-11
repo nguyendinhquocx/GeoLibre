@@ -19,7 +19,9 @@ import concurrent.futures
 import json
 import logging
 import math
+import os
 import re
+import threading
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,53 @@ class SqlInputTooLarge(ValueError):
 
 class SqlTimeout(Exception):
     """Raised when a SQL statement exceeds :data:`_STATEMENT_TIMEOUT_MS`."""
+
+
+class SqlBusyError(Exception):
+    """Raised when all concurrent SedonaDB query slots are currently occupied."""
+
+
+def _read_max_concurrent_queries() -> int:
+    raw = os.environ.get("GEOLIBRE_SQL_MAX_CONCURRENT", "4").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid GEOLIBRE_SQL_MAX_CONCURRENT=%r; falling back to default 4",
+            raw,
+        )
+        return 4
+    if value < 1:
+        logger.warning(
+            "Invalid GEOLIBRE_SQL_MAX_CONCURRENT=%r; must be >= 1, falling back to default 4",
+            raw,
+        )
+        return 4
+    return value
+
+
+# Bound concurrent SedonaDB Rust executions across the sidecar (configured via
+# GEOLIBRE_SQL_MAX_CONCURRENT, default 4). Because the Rust engine exposes no
+# query cancellation API, a slow or hung statement keeps holding its semaphore
+# slot past _STATEMENT_TIMEOUT_MS until the background worker finishes; once
+# all slots are held, new /sql/run requests return HTTP 429 until a worker
+# completes or the sidecar restarts.
+_MAX_CONCURRENT_QUERIES = _read_max_concurrent_queries()
+_QUERY_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_QUERIES)
+_QUERY_EXECUTOR_LOCK = threading.Lock()
+_QUERY_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _get_query_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Return the shared bounded thread pool for SedonaDB executions."""
+    global _QUERY_EXECUTOR
+    with _QUERY_EXECUTOR_LOCK:
+        if _QUERY_EXECUTOR is None:
+            _QUERY_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_MAX_CONCURRENT_QUERIES,
+                thread_name_prefix="sedona-sql",
+            )
+        return _QUERY_EXECUTOR
 
 
 def _import_sedona() -> Any:
@@ -116,7 +165,7 @@ def _is_missing(value: Any) -> bool:
 
 
 _FORBIDDEN_FILE_TABLE_FUNCTIONS = re.compile(
-    r"\b(?:read_parquet|read_csv|read_json|read_avro|read_arrow|parquet_scan|csv_scan)\s*\(",
+    r"\b(?:read_\w*|parquet_\w*|csv_\w*|st_read\w*|iceberg_\w*|sniff_csv|glob)\s*\(",
     re.IGNORECASE,
 )
 _ALLOWED_LEADING_KEYWORDS = frozenset({"SELECT", "WITH", "VALUES", "EXPLAIN"})
@@ -262,7 +311,6 @@ _CLAUSE_END_KEYWORDS = frozenset(
         "EXCEPT",
         "WINDOW",
         "QUALIFY",
-        "SET",
         "VALUES",
         "SELECT",
         "WITH",
@@ -291,8 +339,12 @@ def _has_string_table_reference(stripped_sql: str) -> bool:
     # so function-argument FROM syntax such as TRIM(' ' FROM ' abc ') or
     # EXTRACT(YEAR FROM '2020-01-01'::date) is not mistaken for a FROM clause.
     query_depths: set[int] = {0}
-    for tok in tokens:
+    prev_tok = ""
+    prev_upper = ""
+    n_tokens = len(tokens)
+    for idx, tok in enumerate(tokens):
         upper = tok.upper()
+        next_tok = tokens[idx + 1] if idx + 1 < n_tokens else ""
         if tok == "(":
             if from_depths.get(depth) == "after_table":
                 fn_name = last_table_tok.get(depth, "").upper()
@@ -308,40 +360,66 @@ def _has_string_table_reference(stripped_sql: str) -> bool:
                 # follows, _CLAUSE_END_KEYWORDS clears this inner depth while
                 # keeping the outer FROM depth active.
                 from_depths[depth] = "expect"
+            prev_tok, prev_upper = tok, upper
             continue
         if tok == ")":
             from_depths.pop(depth, None)
             last_table_tok.pop(depth, None)
             query_depths.discard(depth)
             depth = max(0, depth - 1)
+            prev_tok, prev_upper = tok, upper
             continue
         if upper == "SELECT":
             query_depths.add(depth)
         if upper == "JOIN" or (upper == "FROM" and depth in query_depths):
             from_depths[depth] = "expect"
+            prev_tok, prev_upper = tok, upper
+            continue
+        if upper == "TABLE" and prev_upper in {
+            "",
+            "(",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "ALL",
+            "DISTINCT",
+        }:
+            from_depths[depth] = "expect"
+            prev_tok, prev_upper = tok, upper
             continue
         if depth not in from_depths:
+            prev_tok, prev_upper = tok, upper
             continue
         if tok == ",":
             from_depths[depth] = "expect"
+            prev_tok, prev_upper = tok, upper
             continue
         if tok == ".":
             if from_depths[depth] == "after_table":
                 from_depths[depth] = "expect"
+            prev_tok, prev_upper = tok, upper
             continue
-        if upper in _CLAUSE_END_KEYWORDS:
+        if (
+            upper in _CLAUSE_END_KEYWORDS
+            and prev_tok != "."
+            and prev_upper != "AS"
+            and next_tok != ","
+        ):
             from_depths.pop(depth, None)
             last_table_tok.pop(depth, None)
+            prev_tok, prev_upper = tok, upper
             continue
         if tok in {"''", '"/"'} and from_depths[depth] == "expect":
             return True
         if upper in {"ONLY", "LATERAL"} and from_depths[depth] == "expect":
+            prev_tok, prev_upper = tok, upper
             continue
         if from_depths[depth] == "expect":
             from_depths[depth] = "after_table"
             last_table_tok[depth] = tok
         else:
             from_depths[depth] = "rest"
+        prev_tok, prev_upper = tok, upper
     return False
 
 
@@ -390,17 +468,23 @@ def run_sql(sql: str, layers: Optional[list[dict]] = None) -> dict:
         ``rows`` and as GeoJSON in ``geojson``.
 
     Raises:
+        SqlBusyError: All concurrent SedonaDB query slots are currently busy.
         SqlInputTooLarge: A layer or the query result exceeds :data:`MAX_FEATURES`.
+        SqlTimeout: The query exceeded :data:`_STATEMENT_TIMEOUT_MS`.
         ValueError: Invalid input.
         Exception: Whatever SedonaDB raises for an invalid SQL statement.
     """
     _validate_read_only_sql(sql)
-    sedona_db = _import_sedona()
-    import geopandas as gpd  # noqa: PLC0415
-
-    connection = sedona_db.connect()
-    future = None
+    sem = _QUERY_SEMAPHORE
+    if not sem.acquire(blocking=False):
+        raise SqlBusyError("Too many spatial SQL queries are currently running; try again shortly.")
+    connection: Any = None
+    future: concurrent.futures.Future[Any] | None = None
     try:
+        sedona_db = _import_sedona()
+        import geopandas as gpd  # noqa: PLC0415
+
+        connection = sedona_db.connect()
         for layer in layers or []:
             name = str(layer.get("name") or "").strip()
             geojson = layer.get("geojson")
@@ -425,23 +509,20 @@ def run_sql(sql: str, layers: Optional[list[dict]] = None) -> dict:
             r = r.limit(MAX_FEATURES + 1)
             return r.to_pandas()
 
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = _get_query_executor().submit(_execute)
         try:
-            future = pool.submit(_execute)
-            try:
-                frame = future.result(timeout=timeout_secs)
-            except concurrent.futures.TimeoutError:
-                # No cancellation attempt: the pool has a single worker and a
-                # single task, so by the time this fires ``_execute`` is already
-                # running and ``future.cancel()`` would return False. The Rust
-                # engine exposes no way to interrupt an in-flight query, so the
-                # statement runs to completion and the ``finally`` block below
-                # defers closing the connection until it does.
-                raise SqlTimeout(
-                    f"Spatial SQL timed out after {int(timeout_secs)} seconds"
-                ) from None
-        finally:
-            pool.shutdown(wait=False)
+            frame = future.result(timeout=timeout_secs)
+        except concurrent.futures.TimeoutError:
+            # The Rust engine exposes no way to interrupt an in-flight query,
+            # so the statement runs to completion and the ``finally`` block
+            # below defers closing the connection and releasing the concurrency
+            # slot until it actually finishes.
+            logger.warning(
+                "SedonaDB SQL query exceeded %ds timeout; concurrency slot remains "
+                "held until the background worker finishes",
+                int(timeout_secs),
+            )
+            raise SqlTimeout(f"Spatial SQL timed out after {int(timeout_secs)} seconds") from None
         if len(frame) > MAX_FEATURES:
             # Input registration already caps each layer, but a query can still
             # expand rows (cross joins, generate_series, etc.). Bound the
@@ -485,18 +566,22 @@ def run_sql(sql: str, layers: Optional[list[dict]] = None) -> dict:
         }
     finally:
         # SedonaDB connections are Rust-backed; release promptly rather than
-        # waiting on GC. Tolerate bindings that expose no close().
-        def _close_connection(*_args: object) -> None:
-            close = getattr(connection, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 - best-effort cleanup
-                    # A failed close can strand Rust-backed resources, so give
-                    # operators a signal. The SQL text is deliberately omitted.
-                    logger.warning("Failed to close the SedonaDB connection", exc_info=True)
+        # waiting on GC. Tolerate bindings that expose no close(). Release the
+        # concurrency slot only after the worker finishes and closes its
+        # connection so timed-out queries remain counted against the cap.
+        def _cleanup(*_args: object) -> None:
+            if connection is not None:
+                close = getattr(connection, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001 - best-effort cleanup
+                        # A failed close can strand Rust-backed resources, so give
+                        # operators a signal. The SQL text is deliberately omitted.
+                        logger.warning("Failed to close the SedonaDB connection", exc_info=True)
+            sem.release()
 
-        if future is not None and not future.done():
-            future.add_done_callback(_close_connection)
+        if future is not None:
+            future.add_done_callback(_cleanup)
         else:
-            _close_connection()
+            _cleanup()

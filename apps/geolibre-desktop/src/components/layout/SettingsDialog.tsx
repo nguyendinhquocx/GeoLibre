@@ -1,7 +1,10 @@
 import {
-  overlayStoredPreferenceCredentials,
   changedPreferenceCredentials,
+  geocodingApiKeyAccount,
+  normalizeGeocodingProviderId,
+  overlayStoredPreferenceCredentials,
   useAppStore,
+  usesBuiltInGeocoderEndpoints,
   type MapProjection,
   type ProjectPreferences,
 } from "@geolibre/core";
@@ -82,10 +85,25 @@ import {
 } from "../../lib/ui-profile";
 import type { RuntimeEnv } from "../../lib/assistant/provider";
 import { loadOsEnvVars, readOsEnv } from "../../lib/assistant/os-env";
-import { normalizeS3DefaultLocation } from "../../lib/s3-connections";
 import {
-  projectCredentialsInKeychain,
+  normalizeS3DefaultLocation,
+  optedInAmbientS3EndpointOrigins,
+} from "../../lib/s3-connections";
+import { clearS3SignerCaches } from "../../lib/s3-signer";
+import {
+  listS3AmbientCustomEndpoints,
+  setS3AmbientCustomEndpointAllowed,
+} from "../../lib/tauri-s3-media";
+import {
+  credentialStorageLocation,
+  hasPendingCredential,
+  useCredentialStorageStatus,
+} from "../../lib/credential-store";
+import { notify } from "../../lib/notify";
+import {
+  projectCredentialsStoredLocally,
   rememberProjectCredentials,
+  useProjectCredentialStore,
 } from "../../lib/project-credentials";
 import { AiSection } from "./settings/AiSection";
 import { AppearanceSection, updateSavedThemeScheme } from "./settings/AppearanceSection";
@@ -226,6 +244,21 @@ const SECTION_GATE: Partial<Record<SettingsSection, string>> = {
   cloudStorage: "settings.cloudStorage",
 };
 
+// Serialize ambient S3 custom-endpoint allowlist reconciliation across save
+// sessions so closing and reopening Settings while an allowlist IPC is in
+// flight never lets a stale session interleave mutations or roll back a newer
+// session's grants.
+let ambientEndpointReconcileTail: Promise<void> = Promise.resolve();
+
+function enqueueAmbientEndpointReconcile<T>(op: () => Promise<T>): Promise<T> {
+  const run = ambientEndpointReconcileTail.then(op, op);
+  ambientEndpointReconcileTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 export function SettingsDialog({
   buttonClassName,
   buttonSize = "sm",
@@ -330,6 +363,12 @@ export function SettingsDialog({
     cloneDesktopSettings(desktopSettings, initialCredentialPreferences),
   );
   const seededCredentialPreferencesRef = useRef<ProjectPreferences>(initialCredentialPreferences);
+  // Raw inline geocoding keys from the project before overlaying device-stored
+  // credentials, so untouched stored keys are never promoted to inline overrides
+  // (even if another tab rotates or deletes the stored key while Settings is open).
+  const initialInlineGeocodingKeysRef = useRef<Readonly<Record<string, string>>>({
+    ...preferences.geocoding.apiKeys,
+  });
   const [error, setError] = useState<string | null>(null);
   // Live map projection, captured when the dialog opens. The Globe projection
   // lets the map drift slightly past restricted bounds, so we warn users to
@@ -389,8 +428,10 @@ export function SettingsDialog({
       setPendingFocus(null);
       return;
     }
-    const storePreferences = overlayStoredPreferenceCredentials(useAppStore.getState().preferences);
+    const rawPreferences = useAppStore.getState().preferences;
+    const storePreferences = overlayStoredPreferenceCredentials(rawPreferences);
     seededCredentialPreferencesRef.current = storePreferences;
+    initialInlineGeocodingKeysRef.current = { ...rawPreferences.geocoding.apiKeys };
     syncedUiProfilePolicyRevisionRef.current = getUiProfilePolicyRevision();
     syncedDeploymentPolicyRevisionRef.current = getDeploymentPolicyRevision();
     setDraftPreferences(clonePreferences(storePreferences));
@@ -557,7 +598,21 @@ export function SettingsDialog({
     updateSavedUiProfile({ enabled: true, level: null });
   };
 
-  const saveSettings = () => {
+  const [savingSettings, setSavingSettings] = useState(false);
+  const saveSessionRef = useRef(0);
+
+  // Invalidate any in-flight async save whenever the dialog opens/closes so a
+  // slow allowlist IPC from a cancelled dialog or prior project can never
+  // overwrite the next project's preferences.
+  useEffect(() => {
+    saveSessionRef.current += 1;
+    setSavingSettings(false);
+  }, [open]);
+
+  const saveSettings = async () => {
+    if (savingSettings) return;
+    const sessionToken = ++saveSessionRef.current;
+    const initialProjectGeneration = useAppStore.getState().projectGeneration;
     const normalized = normalizePreferences(draftPreferences);
     const validationError = validateEnvironmentVariables(normalized.environmentVariables);
     if (validationError) {
@@ -570,16 +625,232 @@ export function SettingsDialog({
       return;
     }
 
-    if (projectCredentialsInKeychain()) {
-      // Before setPreferences: the cache update is synchronous, so a cleared
-      // value is gone before the runtime env re-projects. The store keeps the
-      // plaintext until a project save moves it out, so a failed keychain
-      // write never loses the value: that save falls back to the prompt.
-      void rememberProjectCredentials(
-        changedPreferenceCredentials(seededCredentialPreferencesRef.current, normalized),
-      );
+    if (isTauri()) {
+      const savedConnections = useDesktopSettingsStore.getState().desktopSettings.s3Connections;
+      const previousOrigins = optedInAmbientS3EndpointOrigins(savedConnections);
+      const nextOrigins = optedInAmbientS3EndpointOrigins(draftDesktopSettings.s3Connections);
+      const isStaleSession = () =>
+        saveSessionRef.current !== sessionToken ||
+        useAppStore.getState().projectGeneration !== initialProjectGeneration;
+      setSavingSettings(true);
+      setError(null);
+      let abortedByStaleSession = false;
+      try {
+        abortedByStaleSession = await enqueueAmbientEndpointReconcile(async () => {
+          if (isStaleSession()) return true;
+          const addedOrigins: string[] = [];
+          const revokedOrigins: string[] = [];
+          let attemptedRevoke = false;
+          const rollbackMutations = async (): Promise<string[]> => {
+            const failedRollback: string[] = [];
+            for (const origin of addedOrigins) {
+              attemptedRevoke = true;
+              try {
+                await setS3AmbientCustomEndpointAllowed(origin, false);
+              } catch {
+                failedRollback.push(origin);
+              }
+            }
+            for (const origin of revokedOrigins) {
+              try {
+                await setS3AmbientCustomEndpointAllowed(origin, true);
+              } catch {
+                failedRollback.push(origin);
+              }
+            }
+            if (attemptedRevoke || revokedOrigins.length > 0) {
+              // Any attempted revocation (even one whose persistence write
+              // failed) may have evicted native `geolibre-s3://` handles in
+              // Rust; drop stale cached handles in the signer so the next read
+              // registers a fresh handle instead of hitting 403.
+              clearS3SignerCaches();
+            }
+            return failedRollback;
+          };
+          const rollbackForStaleSession = async (): Promise<true> => {
+            const failedRollback = await rollbackMutations();
+            if (failedRollback.length > 0) {
+              notify.warning(
+                t("settings.cloudStorage.ambientRollbackFailedNotice", {
+                  origins: failedRollback.join(", "),
+                }),
+                {
+                  durationMs: null,
+                  pinned: true,
+                  dedupeKey: "s3-ambient-rollback-failed",
+                },
+              );
+            }
+            return true;
+          };
+          try {
+            const currentlyAllowed = new Set(await listS3AmbientCustomEndpoints());
+            if (isStaleSession()) return true;
+            const toAdd = [...nextOrigins].filter((origin) => !currentlyAllowed.has(origin));
+            const toRevoke = [...new Set([...previousOrigins, ...currentlyAllowed])].filter(
+              (origin) => !nextOrigins.has(origin),
+            );
+            for (const origin of toAdd) {
+              if (isStaleSession()) {
+                return await rollbackForStaleSession();
+              }
+              await setS3AmbientCustomEndpointAllowed(origin, true);
+              addedOrigins.push(origin);
+            }
+            if (isStaleSession()) {
+              return await rollbackForStaleSession();
+            }
+            for (const origin of toRevoke) {
+              if (isStaleSession()) {
+                return await rollbackForStaleSession();
+              }
+              if (!currentlyAllowed.has(origin)) continue;
+              attemptedRevoke = true;
+              await setS3AmbientCustomEndpointAllowed(origin, false);
+              revokedOrigins.push(origin);
+            }
+            if (isStaleSession()) {
+              return await rollbackForStaleSession();
+            }
+            return false;
+          } catch (err) {
+            const failedRollback = await rollbackMutations();
+            if (failedRollback.length > 0) {
+              const baseMessage = err instanceof Error ? err.message : String(err);
+              throw new Error(
+                t("settings.cloudStorage.ambientRollbackFailed", {
+                  message: baseMessage,
+                  origins: failedRollback.join(", "),
+                }),
+              );
+            }
+            throw err;
+          }
+        });
+      } catch (err) {
+        if (saveSessionRef.current === sessionToken) {
+          setError(err instanceof Error ? err.message : String(err));
+          setSection("cloudStorage");
+          setSavingSettings(false);
+        }
+        return;
+      }
+      if (abortedByStaleSession || isStaleSession()) {
+        if (saveSessionRef.current === sessionToken) {
+          setSavingSettings(false);
+        }
+        return;
+      }
+      setSavingSettings(false);
     }
-    setPreferences(normalized);
+
+    let preferencesToCommit = normalized;
+    if (projectCredentialsStoredLocally()) {
+      const changes = changedPreferenceCredentials(
+        seededCredentialPreferencesRef.current,
+        normalized,
+      );
+      // Before setPreferences: the cache update is synchronous, so a cleared
+      // value is gone before the runtime env re-projects.
+      const saveProjectGeneration = useAppStore.getState().projectGeneration;
+      const persistPromise = rememberProjectCredentials(changes);
+      // Keep device-stored geocoding keys out of the project's inline `apiKeys`
+      // map so an unrelated Save cannot copy stored keys into a custom-endpoint
+      // project or turn a stale draft into an inline override after another tab
+      // rotates or deletes the stored key. Genuine file overrides, custom
+      // endpoint edits, failed writes, and in-flight native keychain writes stay
+      // inline until durable storage is confirmed.
+      const failedAccounts = useProjectCredentialStore.getState().failedAccounts;
+      const activeProviderId = normalizeGeocodingProviderId(normalized.geocoding.providerId);
+      const isKeychain = credentialStorageLocation() === "keychain";
+      const pendingNativeKeys: Array<{ providerId: string; account: string; key: string }> = [];
+      const inlineApiKeys: Record<string, string> = {};
+      for (const [providerId, key] of Object.entries(normalized.geocoding.apiKeys)) {
+        const account = geocodingApiKeyAccount(providerId);
+        const seededKey =
+          seededCredentialPreferencesRef.current.geocoding.apiKeys[providerId]?.trim() ?? "";
+        const wasInlineOverride = Boolean(
+          initialInlineGeocodingKeysRef.current[providerId]?.trim(),
+        );
+        const edited = key !== seededKey;
+        const customEndpoint =
+          providerId === activeProviderId &&
+          !usesBuiltInGeocoderEndpoints(normalized.geocoding, providerId);
+        if (customEndpoint) {
+          if (edited || wasInlineOverride) {
+            inlineApiKeys[providerId] = key;
+          }
+          continue;
+        }
+        if (!edited) {
+          if (wasInlineOverride) {
+            inlineApiKeys[providerId] = key;
+          }
+          continue;
+        }
+        if (isKeychain && changes[account]) {
+          inlineApiKeys[providerId] = key;
+          pendingNativeKeys.push({ providerId, account, key });
+          continue;
+        }
+        if (failedAccounts[account]) {
+          inlineApiKeys[providerId] = key;
+        }
+      }
+      preferencesToCommit = {
+        ...normalized,
+        geocoding: { ...normalized.geocoding, apiKeys: inlineApiKeys },
+      };
+      const showStorageWarning = () => {
+        if (credentialStorageLocation() === "browser") {
+          notify.warning(t("settings.credentials.browserUnavailable"));
+        } else {
+          const storeError = useCredentialStorageStatus.getState().error;
+          notify.warning(
+            storeError
+              ? t("settings.credentials.unavailable", { error: storeError })
+              : t("settings.credentials.projectKeychainUnavailable"),
+          );
+        }
+      };
+      void persistPromise.then((stored) => {
+        if (pendingNativeKeys.length > 0) {
+          const latestFailed = useProjectCredentialStore.getState().failedAccounts;
+          const confirmed = pendingNativeKeys.filter(
+            ({ account }) => !latestFailed[account] && !hasPendingCredential(account),
+          );
+          if (confirmed.length > 0) {
+            useAppStore.setState((state) => {
+              if (state.projectGeneration !== saveProjectGeneration) return state;
+              const currentKeys = state.preferences.geocoding.apiKeys;
+              const currentActive = normalizeGeocodingProviderId(
+                state.preferences.geocoding.providerId,
+              );
+              let changed = false;
+              const nextKeys = { ...currentKeys };
+              for (const { providerId, key } of confirmed) {
+                const isCustom =
+                  providerId === currentActive &&
+                  !usesBuiltInGeocoderEndpoints(state.preferences.geocoding, providerId);
+                if (!isCustom && nextKeys[providerId] === key) {
+                  delete nextKeys[providerId];
+                  changed = true;
+                }
+              }
+              if (!changed) return state;
+              return {
+                preferences: {
+                  ...state.preferences,
+                  geocoding: { ...state.preferences.geocoding, apiKeys: nextKeys },
+                },
+              };
+            });
+          }
+        }
+        if (!stored) showStorageWarning();
+      }, showStorageWarning);
+    }
+    setPreferences(preferencesToCommit);
     commitLocatorPortalApprovals(normalized.geocoding.locators ?? []);
     // When a level preset is still active, recompute its hidden lists from the
     // current plugin registry at save time. The draft was snapshotted when the
@@ -1132,7 +1403,7 @@ export function SettingsDialog({
               <Button type="button" variant="outline" onClick={() => setOpen(false)}>
                 {t("common.cancel")}
               </Button>
-              <Button type="button" onClick={saveSettings}>
+              <Button type="button" disabled={savingSettings} onClick={() => void saveSettings()}>
                 {t("settings.saveButton")}
               </Button>
             </div>

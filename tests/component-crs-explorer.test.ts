@@ -58,6 +58,9 @@ function renderDialog(overrides: Record<string, unknown> = {}) {
 const search = () => screen.getByRole("combobox", { name: "Search coordinate systems" });
 const type = (value: string) => fireEvent.change(search(), { target: { value } });
 const optionNames = () => screen.queryAllByRole("option").map((o) => o.textContent ?? "");
+const nodeNames = () => screen.queryAllByRole("treeitem").map((o) => o.textContent ?? "");
+const activeRow = () =>
+  document.getElementById(search().getAttribute("aria-activedescendant") ?? "")?.textContent ?? "";
 
 describe("CrsExplorerDialog", () => {
   it("names exactly what the choice assigns", () => {
@@ -65,10 +68,61 @@ describe("CrsExplorerDialog", () => {
     assert.ok(screen.getByText("Coordinate system of the measured grid"));
   });
 
-  it("lists every system when nothing is typed", () => {
+  it("shows the tree when nothing is typed, and the list once something is", () => {
     renderDialog();
-    assert.equal(optionNames().length, 5);
+    assert.ok(screen.getByRole("tree"));
+    assert.deepEqual(nodeNames(), ["By type5", "By place5"]);
     assert.ok(screen.getByText("5 systems"));
+    type("w");
+    assert.equal(screen.queryByRole("tree"), null);
+    assert.ok(screen.getByRole("listbox"));
+  });
+
+  it("opens a branch by click and by the arrow keys, and closes it again", () => {
+    renderDialog();
+    const key = (name: string) => fireEvent.keyDown(search(), { key: name });
+    fireEvent.click(screen.getByRole("treeitem", { name: /By type/ }));
+    assert.deepEqual(nodeNames(), ["By type5", "Geographic1", "Projected4", "By place5"]);
+    // Down to Geographic, right opens it, right again steps into it.
+    key("ArrowDown");
+    key("ArrowRight");
+    key("ArrowRight");
+    assert.match(activeRow(), /EPSG:4326/);
+    // Left goes up to the group, then closes it.
+    key("ArrowLeft");
+    assert.match(activeRow(), /^Geographic/);
+    key("ArrowLeft");
+    assert.equal(nodeNames().length, 4);
+    assert.equal(screen.queryByRole("treeitem", { name: /EPSG:4326/ }), null);
+  });
+
+  it("opens a group with Enter and applies a system with a second Enter", () => {
+    const { chosen } = renderDialog();
+    const key = (name: string) => fireEvent.keyDown(search(), { key: name });
+    key("Enter");
+    key("ArrowDown");
+    key("Enter");
+    key("ArrowDown");
+    key("Enter");
+    assert.equal(chosen.length, 0);
+    key("Enter");
+    assert.deepEqual(
+      chosen.map((record) => record.id),
+      ["EPSG:4326"],
+    );
+  });
+
+  it("opens the tree down to the system the field already holds", () => {
+    renderDialog({ initialValue: "EPSG:3116" });
+    const held = screen.getByRole("treeitem", { name: /EPSG:3116/ });
+    assert.equal(held.getAttribute("aria-selected"), "true");
+    assert.equal(search().getAttribute("aria-activedescendant"), held.id);
+  });
+
+  it("offers no geographic branch to a field that takes only projected systems", () => {
+    renderDialog({ constraint: { kinds: ["projected"] } });
+    fireEvent.click(screen.getByRole("treeitem", { name: /By type/ }));
+    assert.deepEqual(nodeNames(), ["By type4", "Projected4", "By place4"]);
   });
 
   it("searches by a word from the area of use and ranks a name hit first", () => {
@@ -85,6 +139,46 @@ describe("CrsExplorerDialog", () => {
     fireEvent.click(screen.getAllByRole("option")[0]);
     assert.ok(screen.getByText("Transverse Mercator"));
     assert.match(screen.getByText(/W -75.59°/).textContent ?? "", /N 11.82°/);
+  });
+
+  it("shows the globe for the selected system, and says so when the map cannot draw", async () => {
+    renderDialog();
+    type("bogota");
+    fireEvent.click(screen.getAllByRole("option")[0]);
+    assert.ok(
+      screen.getByRole("group", {
+        name: "Globe showing where the selected coordinate system applies",
+      }),
+    );
+    // jsdom has no WebGL, so the map cannot start: the text box above stays the answer.
+    assert.ok(
+      await screen.findByText("The map is unavailable here. The bounding box is listed above."),
+    );
+  });
+
+  it("shows no globe for a system without an area box", () => {
+    const withoutArea: CrsRegistryDocument = {
+      ...doc,
+      crs: [...doc.crs, [0, 99999, 1, -1, 0, "Synthetic without area"] as const],
+    };
+    renderDialog({ registry: buildCrsRegistry(withoutArea) });
+    type("synthetic without");
+    fireEvent.click(screen.getAllByRole("option")[0]);
+    assert.ok(screen.getByRole("heading", { name: "Synthetic without area" }));
+    assert.equal(screen.queryByRole("group", { name: /Globe showing/ }), null);
+  });
+
+  it("shows no globe for a box wholly beyond the latitude the map can draw", () => {
+    const polar: CrsRegistryDocument = {
+      ...doc,
+      areas: [...doc.areas, ["Antarctica", -180, -90, 180, -88] as const],
+      crs: [...doc.crs, [0, 99998, 1, doc.areas.length, 0, "Synthetic polar"] as const],
+    };
+    renderDialog({ registry: buildCrsRegistry(polar) });
+    type("synthetic polar");
+    fireEvent.click(screen.getAllByRole("option")[0]);
+    assert.ok(screen.getByText(/S -90/));
+    assert.equal(screen.queryByRole("group", { name: /Globe showing/ }), null);
   });
 
   it("flags a box that crosses the antimeridian", () => {
@@ -245,6 +339,7 @@ describe("CrsExplorerDialog", () => {
 
   it("tells a screen reader the size of the whole list", () => {
     renderDialog();
+    type("w");
     const options = screen.getAllByRole("option");
     assert.equal(options[1].getAttribute("aria-posinset"), "2");
     assert.equal(options[1].getAttribute("aria-setsize"), String(options.length));
@@ -369,6 +464,23 @@ describe("CrsField", () => {
     fireEvent.change(input, { target: { value: "epsg 32618" } });
     fireEvent.change(input, { target: { value: "ESRI:102100" } });
     assert.deepEqual(changes, ["3116", "32618", "ESRI:102100"]);
+  });
+
+  it("drops a typed ESRI prefix only in a field that takes either registry", () => {
+    const changes: string[] = [];
+    render(
+      createElement(CrsField, {
+        id: "f",
+        value: "",
+        onChange: (value: string) => changes.push(value),
+        title: "x",
+        valueFormat: "wkid",
+      }),
+    );
+    const input = document.getElementById("f") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "ESRI:102003" } });
+    fireEvent.change(input, { target: { value: "EPSG:3116" } });
+    assert.deepEqual(changes, ["102003", "3116"]);
   });
 
   it("does not name prefixed text in a field that stores a bare number", () => {

@@ -110,6 +110,12 @@ describe("project credential redaction", () => {
       redactUrlCredentials("https://example.com/tiles?token=secret"),
       "https://example.com/tiles",
     );
+    assert.equal(
+      redactUrlCredentials(
+        "https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk=tdt-secret",
+      ),
+      "https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}",
+    );
     const result = redactProjectCredentials({
       ...createEmptyProject("Survey"),
       layers: [
@@ -534,5 +540,95 @@ describe("registry-declared publishable plugin settings", () => {
     } finally {
       setRegistryPublishableSettings([]);
     }
+  });
+
+  it("redacts multiple embedded URLs in SQL strings and sweeps storymap, derivation, and models", () => {
+    const sql =
+      "SELECT * FROM read_parquet('https://a.example/1.parquet?foo=1') " +
+      "JOIN read_parquet('https://b.example/2.parquet?token=SECRET_KEY')";
+    const redactedSql = redactUrlCredentials(sql);
+    assert.ok(!redactedSql.includes("SECRET_KEY"), redactedSql);
+    assert.ok(redactedSql.includes("foo=1"), redactedSql);
+    assert.ok(
+      redactedSql.includes("JOIN read_parquet('https://b.example/2.parquet')"),
+      redactedSql,
+    );
+
+    const project = createEmptyProject("Deep Redaction");
+    project.layers = [
+      {
+        id: "l1",
+        name: "SQL Layer",
+        type: "geojson",
+        visible: true,
+        opacity: 1,
+        source: {},
+        style: DEFAULT_LAYER_STYLE,
+        metadata: {},
+        derivation: {
+          kind: "sql-query",
+          engine: "duckdb",
+          sql,
+          autoUpdate: false,
+        },
+      },
+    ];
+    project.storymap = {
+      title: "Story",
+      chapters: [
+        {
+          id: "c1",
+          title: "Ch 1",
+          description: "Desc",
+          image: "https://cdn.example/img.png?access_token=STORY_SECRET",
+          center: [0, 0],
+          zoom: 4,
+          bearing: 0,
+          pitch: 0,
+        },
+      ],
+    } as unknown as GeoLibreProject["storymap"];
+    project.models = [
+      {
+        id: "m1",
+        name: "Model",
+        steps: [{ id: "s1", toolId: "x", parameters: { apiKey: "MODEL_SECRET" } }],
+      },
+    ] as unknown as GeoLibreProject["models"];
+
+    const { project: safe } = redactProjectCredentials(project);
+    const dumped = JSON.stringify(safe);
+    assert.ok(!dumped.includes("SECRET_KEY"));
+    assert.ok(!dumped.includes("STORY_SECRET"));
+    assert.ok(!dumped.includes("MODEL_SECRET"));
+  });
+
+  it("redacts credentials after parentheses in embedded URLs while preserving outer prose parens", () => {
+    assert.equal(
+      redactUrlCredentials("see https://h.example/a(1).png?token=SECRET"),
+      "see https://h.example/a(1).png",
+    );
+    assert.equal(
+      redactUrlCredentials("(see https://h.example/tile.png?token=SECRET)"),
+      "(see https://h.example/tile.png)",
+    );
+    assert.equal(
+      redactUrlCredentials("(https://h.example/a(1).png?token=SECRET)"),
+      "(https://h.example/a(1).png)",
+    );
+    assert.equal(redactUrlCredentials("https://h.example/x?token='SECRET'"), "https://h.example/x");
+  });
+
+  it("redacts expanded Azure SAS and cloud auth URL parameters", () => {
+    const azureUrl =
+      "https://acct.blob.core.windows.net/data/file.tif?keep=1&skoid=oid&sktid=tid&skt=2026-01-01&ske=2026-01-02&sks=b&skv=2020-08-04&scid=cid";
+    assert.equal(
+      redactUrlCredentials(azureUrl),
+      "https://acct.blob.core.windows.net/data/file.tif?keep=1",
+    );
+
+    const cloudUrl =
+      "https://storage.example/obj?awsaccesskeyid=AKIA&googleaccessid=svc&access_key=ak&secret_key=sk&private_key=pk&layer=roads";
+    assert.equal(redactUrlCredentials(cloudUrl), "https://storage.example/obj?layer=roads");
   });
 });

@@ -176,7 +176,14 @@ fn start_jupyter_server_blocking(
     // spawn with `--ServerApp.port_retries=0`, a new server would fail to bind
     // and exit 1 ("exited before it was ready") while the orphan lingers. Clear
     // any stale listener and wait for the port to free before spawning.
-    let _ = terminate_jupyter_listeners_on_port(JUPYTER_PORT, &runtime_dir);
+    let expected_config_path = sidecar_project_dir(&app)
+        .ok()
+        .map(|dir| dir.join("jupyter_server_config.py"));
+    let _ = terminate_jupyter_listeners_on_port(
+        JUPYTER_PORT,
+        &runtime_dir,
+        expected_config_path.as_deref(),
+    );
     // Best-effort here: if the port never frees, the spawn below fails with
     // Jupyter's own bind error, which is already reported to the user.
     let _ = wait_for_port_free(JUPYTER_PORT);
@@ -287,7 +294,14 @@ fn start_jupyter_server_blocking(
     let output = CapturedOutput::attach(&mut child);
 
     let base_url = jupyter_base_url();
-    if let Err(error) = wait_for_jupyter_health(&base_url, &token, &mut child, &output) {
+    if let Err(error) = wait_for_jupyter_health(
+        &base_url,
+        &token,
+        &mut child,
+        &output,
+        &state.generation,
+        start_gen,
+    ) {
         terminate_sidecar_child(&mut child, false);
         return Err(error);
     }
@@ -365,7 +379,14 @@ fn stop_jupyter_server_blocking(app: tauri::AppHandle) -> Result<(), String> {
         {
             match app_runtime_dir(&app) {
                 Ok(runtime_dir) => {
-                    let _ = terminate_jupyter_listeners_on_port(JUPYTER_PORT, &runtime_dir);
+                    let expected_config_path = sidecar_project_dir(&app)
+                        .ok()
+                        .map(|dir| dir.join("jupyter_server_config.py"));
+                    let _ = terminate_jupyter_listeners_on_port(
+                        JUPYTER_PORT,
+                        &runtime_dir,
+                        expected_config_path.as_deref(),
+                    );
                 }
                 Err(error) => {
                     eprintln!("Jupyter: skipping the port {JUPYTER_PORT} backstop ({error}).")
@@ -401,12 +422,17 @@ fn wait_for_jupyter_health(
     token: &str,
     child: &mut Child,
     output: &CapturedOutput,
+    generation: &std::sync::atomic::AtomicU64,
+    expected_gen: u64,
 ) -> Result<(), String> {
     // Build the HTTP client once and reuse it across all health polls (this loop
     // runs up to JUPYTER_HEALTH_ATTEMPTS = 240 times).
     let client =
         loopback_http_client().map_err(|error| format!("Could not build HTTP client: {error}"))?;
     for _ in 0..JUPYTER_HEALTH_ATTEMPTS {
+        if generation.load(std::sync::atomic::Ordering::SeqCst) != expected_gen {
+            return Err("Jupyter server startup was cancelled.".to_string());
+        }
         if let Some(status) = child
             .try_wait()
             .map_err(|error| format!("Could not inspect Jupyter process: {error}"))?
@@ -421,7 +447,12 @@ fn wait_for_jupyter_health(
             return Ok(());
         }
 
-        thread::sleep(Duration::from_secs(1));
+        for _ in 0..10 {
+            if generation.load(std::sync::atomic::Ordering::SeqCst) != expected_gen {
+                return Err("Jupyter server startup was cancelled.".to_string());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     Err(child_failure_message(

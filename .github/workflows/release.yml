@@ -55,7 +55,7 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install macOS Rust target
         if: matrix.rust-targets != ''
@@ -85,7 +85,7 @@ jobs:
 
       - name: Build and upload release assets
         id: tauri
-        uses: tauri-apps/tauri-action@v1.0
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_OPTIONS: --max-old-space-size=4096
@@ -140,12 +140,14 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MSIX_PATH: ${{ steps.build_msix.outputs.msix_path }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          $msix = "${{ steps.build_msix.outputs.msix_path }}"
+          $msix = $env:MSIX_PATH
           if (-not (Test-Path $msix)) {
             throw "No MSIX package was created at '$msix'."
           }
-          gh release upload "${{ github.event.release.tag_name }}" "$msix" --clobber
+          gh release upload $env:RELEASE_TAG $msix --clobber
 
       - name: Build portable zip
         id: build_portable
@@ -158,12 +160,14 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PORTABLE_PATH: ${{ steps.build_portable.outputs.portable_path }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          $portable = "${{ steps.build_portable.outputs.portable_path }}"
+          $portable = $env:PORTABLE_PATH
           if (-not (Test-Path $portable)) {
             throw "No portable zip was created at '$portable'."
           }
-          gh release upload "${{ github.event.release.tag_name }}" "$portable" --clobber
+          gh release upload $env:RELEASE_TAG $portable --clobber
 
   homebrew:
     name: Update Homebrew cask

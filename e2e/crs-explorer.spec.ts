@@ -53,6 +53,13 @@ test("finds a system by place, shows its details and fills the field", async ({
   // The method also shows on each list row, so read it from the details sheet.
   await expect(explorer.locator("dl").getByText("Transverse Mercator")).toBeVisible();
   await expect(explorer.locator("dl").getByText(/W -75\.59°/)).toBeVisible();
+
+  // The globe starts inside the window and fills its box (it is laid out after the map is built).
+  const canvas = explorer
+    .getByRole("group", { name: "Globe showing where the selected coordinate system applies" })
+    .locator("canvas");
+  await expect(canvas).toBeVisible();
+  await expect.poll(async () => (await canvas.boundingBox())?.width ?? 0).toBeGreaterThan(150);
   await expectAccessible(page, "crs-explorer", testInfo);
 
   // The choice is applied by the window and lands in the field that opened it.
@@ -120,4 +127,98 @@ test("applies a complete typed code with Enter", async ({ page }) => {
   await reopened.getByRole("navigation").getByRole("button", { name: "Map", exact: true }).click();
   await expect(reopened.getByLabel("Map coordinate reference system")).toHaveValue("custom");
   await expect(page.locator("#settings-map-crs-epsg")).toHaveValue("3116");
+});
+
+test("draws the area of use while the basemap tiles are still loading", async ({ page }) => {
+  test.setTimeout(240_000);
+  // A tile request that never answers: the map's `load` event waits for visible tiles.
+  await page.route(/tile\.openstreetmap\.org/, () => {});
+  await waitForMap(page);
+  await openMapSettings(page);
+  await page.getByRole("button", { name: GLOBE }).click();
+  const explorer = page.getByRole("dialog", { name: "Coordinate system of the map" });
+  await explorer.getByRole("combobox", { name: "Search coordinate systems" }).fill("3116");
+  await explorer.getByRole("option", { name: /MAGNA-SIRGAS \/ Colombia Bogota zone/ }).click();
+  const canvas = explorer
+    .getByRole("group", { name: "Globe showing where the selected coordinate system applies" })
+    .locator("canvas");
+  await expect(canvas).toBeVisible();
+
+  // The outline is #e11d48; look for it in a screenshot of the globe.
+  const hasOutline = async (): Promise<boolean> => {
+    const png = (await canvas.screenshot()).toString("base64");
+    return page.evaluate(async (data) => {
+      const bitmap = await createImageBitmap(
+        await (await fetch(`data:image/png;base64,${data}`)).blob(),
+      );
+      const surface = document.createElement("canvas");
+      surface.width = bitmap.width;
+      surface.height = bitmap.height;
+      const context = surface.getContext("2d")!;
+      context.drawImage(bitmap, 0, 0);
+      const pixels = context.getImageData(0, 0, surface.width, surface.height).data;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i] > 190 && pixels[i + 1] < 90 && pixels[i + 2] < 120) return true;
+      }
+      return false;
+    }, png);
+  };
+  await expect.poll(hasOutline, { timeout: 15_000 }).toBe(true);
+});
+
+test("browses by type and by place without typing", async ({ page }, testInfo) => {
+  test.setTimeout(240_000);
+  await waitForMap(page);
+  await openMapSettings(page);
+  await page.getByRole("button", { name: GLOBE }).click();
+  const explorer = page.getByRole("dialog", { name: "Coordinate system of the map" });
+  const tree = explorer.getByRole("tree");
+  await expect(tree).toBeVisible();
+
+  await tree.getByRole("treeitem", { name: /^By type/ }).click();
+  await tree.getByRole("treeitem", { name: /^Projected/ }).click();
+  await tree.getByRole("treeitem", { name: /^Transverse Mercator\s*\d+$/ }).click();
+  // A branch of thousands of systems is windowed: only the rows in view are drawn.
+  expect(await tree.getByRole("treeitem").count()).toBeLessThan(60);
+  await expectAccessible(page, "crs-explorer-tree", testInfo);
+
+  await tree.getByRole("treeitem", { name: /^Transverse Mercator\s*\d+$/ }).click();
+  await tree.getByRole("treeitem", { name: /^By place/ }).click();
+  // Clicking a group leaves focus in the search box, so the keyboard carries on
+  // from there to a place and its systems.
+  const search = explorer.getByRole("combobox", { name: "Search coordinate systems" });
+  await expect(search).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(explorer.getByRole("treeitem", { name: /EPSG:|ESRI:/ }).first()).toBeVisible();
+  // A click on a system keeps it there too.
+  await explorer
+    .getByRole("treeitem", { name: /EPSG:|ESRI:/ })
+    .first()
+    .click();
+  await expect(search).toBeFocused();
+  // Also when a filter button had the focus: the keys must not stay on the button.
+  await explorer.getByRole("button", { name: "All", exact: true }).click();
+  await tree.getByRole("treeitem", { name: /EPSG:/ }).first().click();
+  await expect(search).toBeFocused();
+  // The star on a row hands the keys back too.
+  await explorer.getByRole("button", { name: "All", exact: true }).focus();
+  await tree.locator("button").first().click();
+  await expect(search).toBeFocused();
+  // On a short window the dialog scrolls the search box out of view. Taking the focus
+  // back must not scroll to it, or the row leaves the pointer before the click lands.
+  await page.setViewportSize({ width: 700, height: 420 });
+  const closed = tree.locator(`[role="treeitem"][aria-expanded="false"]`).first();
+  const target = explorer.locator(`[id="${await closed.getAttribute("id")}"]`);
+  await explorer.getByRole("button", { name: "All", exact: true }).focus();
+  await target.evaluate((row) => row.scrollIntoView({ block: "start" }));
+  await expect(search).not.toBeInViewport();
+  // A real press and release: locator.click() retries, which hides a row that moves.
+  const box = (await target.boundingBox())!;
+  await page.mouse.move(box.x + 40, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(target).toHaveAttribute("aria-expanded", "true");
+  await expect(search).toBeFocused();
 });

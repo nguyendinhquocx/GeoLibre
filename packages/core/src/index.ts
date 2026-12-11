@@ -54,6 +54,7 @@ export * from "./quick-filters";
 export * from "./layer-filters";
 export * from "./level-filter";
 export * from "./zip-directory";
+export * from "./sql-lexer";
 export * from "./imdf-detect";
 export * from "./capabilities";
 export * from "./deployment-capabilities";
@@ -170,6 +171,7 @@ export {
   GEOCODING_PROVIDERS,
   getGeocoderConfig,
   resolveGeocoderConfig,
+  usesBuiltInGeocoderEndpoints,
   getGeocodingProvider,
   normalizeGeocodingProviderId,
   shouldThrottle,
@@ -305,6 +307,7 @@ export {
   redactCredentials,
   redactProjectCredentials,
   redactUrlCredentials,
+  urlHasCredentials,
   setRegistryPublishableSettings,
   type CredentialRedactionResult,
 } from "./credentials";

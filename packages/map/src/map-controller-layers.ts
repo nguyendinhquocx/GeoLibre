@@ -31,14 +31,43 @@ import {
 import { MIN_LAYER_ZOOM } from "./layer-sync-common";
 import { isExternalNativeLayer } from "./layer-sync-external";
 import { isVectorControlLayer } from "./layer-sync-external-paint";
-import { isBasemapControlRasterLayer } from "./layer-sync-external-tiles";
-import { blendModeSignature, syncLayerBlendModes } from "./layer-blend-modes";
+import {
+  isBasemapControlRasterLayer,
+  isWaybackExternalRasterLayer,
+} from "./layer-sync-external-tiles";
+import { blendModeSignature, isBlending, syncLayerBlendModes } from "./layer-blend-modes";
 import { pmtilesLineDecorationLayerIds } from "./pmtiles-layer";
 import { getDynamicPaintProperty, setDynamicPaintProperty } from "./dynamic-style-property";
 import { STORY_OPACITY_PAINT_PROPERTIES } from "./map-engine";
 import { MapControllerStyle } from "./map-controller-style";
 
 const OPACITY_PAINT_PROPERTIES = STORY_OPACITY_PAINT_PROPERTIES;
+
+/**
+ * Style layer types MapLibre draws live rather than into a raster stack, so
+ * an opaque raster above them can fail to cover them. Fill-extrusions write
+ * depth that clips later 3D layers (#3874). With terrain on, symbols, circles
+ * and heatmaps are not draped onto the terrain, and at high zoom they render
+ * through the raster draped above them (#781, maplibre/maplibre-gl-js#7828).
+ * Hiding them while an opaque raster covers them matches what 2D shows.
+ * Hidden labels also drop out of symbol collision, so a label the raster
+ * covers no longer suppresses a visible label from a layer above it.
+ */
+const OCCLUDABLE_BASEMAP_LAYER_TYPES: ReadonlySet<string> = new Set([
+  "fill-extrusion",
+  "symbol",
+  "circle",
+  "heatmap",
+]);
+
+/**
+ * Whether a store layer is the kind of raster that can cover the vector
+ * basemap: a Basemaps-panel raster or Esri Wayback imagery. Opacity,
+ * visibility, overlays and blend modes are checked separately.
+ */
+function isBasemapOccluderCandidate(layer: GeoLibreLayer): boolean {
+  return isBasemapControlRasterLayer(layer) || isWaybackExternalRasterLayer(layer);
+}
 
 type BasemapOcclusionZoomRange = {
   minzoom: number | undefined;
@@ -272,7 +301,7 @@ export class MapControllerLayers extends MapControllerStyle {
    */
   setStoryLayerOpacity(layerId: string, opacity: number, durationMs?: number): void {
     const layer = this.applyStoryLayerOpacity(layerId, opacity, durationMs);
-    if (layer && isBasemapControlRasterLayer(layer)) {
+    if (layer && isBasemapOccluderCandidate(layer)) {
       this.applyBasemapVisibility();
     }
   }
@@ -450,17 +479,45 @@ export class MapControllerLayers extends MapControllerStyle {
     let structureChangedAbove = false;
     let liveOrder: string[] | undefined =
       typeof map.getLayersOrder === "function" ? map.getLayersOrder() : undefined;
+    const initialStyleOrder = liveOrder ?? (map.getStyle().layers ?? []).map(({ id }) => id);
+    const styleOrderIndex = new Map(initialStyleOrder.map((id, index) => [id, index]));
 
-    const isImmediatelyBeforeInOrder = (
-      order: readonly string[],
+    const refreshStyleOrder = (): void => {
+      liveOrder = typeof map.getLayersOrder === "function" ? map.getLayersOrder() : undefined;
+      const styleOrder = liveOrder ?? (map.getStyle().layers ?? []).map(({ id }) => id);
+      styleOrderIndex.clear();
+      for (const [index, id] of styleOrder.entries()) styleOrderIndex.set(id, index);
+    };
+
+    // A logical layer can render through several MapLibre style layers. KML
+    // icon points, for example, use a symbol companion plus a fallback circle
+    // for features without icons. Anchor beneath whichever companion is
+    // currently lowest in the real style order so the inserted layer cannot
+    // split that logical layer in two.
+    const bottommostCandidateId = (layer: GeoLibreLayer): string | undefined => {
+      let bottommostId: string | undefined;
+      let bottommostIndex = Number.POSITIVE_INFINITY;
+      for (const { id } of this.getCandidateStyleLayers(layer)) {
+        const index = styleOrderIndex.get(id);
+        if (index !== undefined && index < bottommostIndex) {
+          bottommostId = id;
+          bottommostIndex = index;
+        }
+      }
+      return bottommostId;
+    };
+
+    // Reads positions from styleOrderIndex, which mirrors liveOrder whenever
+    // getLayersOrder exists (the only case this check runs).
+    const isImmediatelyBeforeInLiveOrder = (
       layerId: string,
       beforeId: string | undefined,
     ): boolean => {
-      const idx = order.indexOf(layerId);
-      if (idx === -1) return false;
-      if (!beforeId) return idx === order.length - 1;
-      const beforeIdx = order.indexOf(beforeId);
-      return beforeIdx !== -1 && idx + 1 === beforeIdx;
+      const idx = styleOrderIndex.get(layerId);
+      if (idx === undefined) return false;
+      if (!beforeId) return idx === styleOrderIndex.size - 1;
+      const beforeIdx = styleOrderIndex.get(beforeId);
+      return beforeIdx !== undefined && idx + 1 === beforeIdx;
     };
 
     const nativeSpanFor = (
@@ -502,9 +559,10 @@ export class MapControllerLayers extends MapControllerStyle {
     // converge, but a map-only embed (`?maponly`) has no panels to trigger one,
     // so the wrong stack is what the viewer keeps looking at. See
     // opengeos/GeoLibre#1404.
+    let beforeStyleLayerId: string | undefined;
     for (let index = layers.length - 1; index >= 0; index -= 1) {
       const layer = layers[index];
-      const beforeId = this.getBeforeStyleLayerId(layers, index);
+      const beforeId = beforeStyleLayerId ?? this.getExternalBeforeStyleLayerId(layer);
       const prev = this.syncedLayerSnapshots.get(layer.id);
       const external = isExternalNativeLayer(layer) || isVectorControlLayer(layer);
       const geoarrow = resolveLayerGeoArrow(layer);
@@ -526,17 +584,19 @@ export class MapControllerLayers extends MapControllerStyle {
           // upper-layer beforeId moves still re-anchor lower layers.
           if (
             prev.lastNativeLayerId === undefined ||
-            isImmediatelyBeforeInOrder(liveOrder, prev.lastNativeLayerId, beforeId)
+            isImmediatelyBeforeInLiveOrder(prev.lastNativeLayerId, beforeId)
           ) {
+            beforeStyleLayerId = bottommostCandidateId(layer) ?? beforeStyleLayerId;
             continue;
           }
         } else if (sameOrder && !structureChangedAbove) {
+          beforeStyleLayerId = bottommostCandidateId(layer) ?? beforeStyleLayerId;
           continue;
         }
       }
 
       syncLayer(map, layer, beforeId);
-      liveOrder = typeof map.getLayersOrder === "function" ? map.getLayersOrder() : undefined;
+      refreshStyleOrder();
       const { firstNativeLayerId, lastNativeLayerId } = nativeSpanFor(layer, liveOrder);
       if (
         !prev ||
@@ -555,6 +615,7 @@ export class MapControllerLayers extends MapControllerStyle {
         firstNativeLayerId,
         lastNativeLayerId,
       });
+      beforeStyleLayerId = bottommostCandidateId(layer) ?? beforeStyleLayerId;
     }
     this.layerIds = nextIds;
     this.syncedLayers = layers;
@@ -664,6 +725,19 @@ export class MapControllerLayers extends MapControllerStyle {
 
   private styleReloadHandler: (() => void) | null = null;
 
+  protected clearStyleSyncListeners(): void {
+    if (this.styleReloadHandler) {
+      this.map?.off("style.load", this.styleReloadHandler);
+      this.styleReloadHandler = null;
+    }
+    if (this.styleLoadHandler) {
+      this.map?.off("style.load", this.styleLoadHandler);
+      this.map?.off("load", this.styleLoadHandler);
+      this.styleLoadHandler = null;
+    }
+    this.storyPaintBases.clear();
+  }
+
   waitAndSyncLayers(layers: GeoLibreLayer[]): void {
     if (!this.map) return;
 
@@ -702,19 +776,18 @@ export class MapControllerLayers extends MapControllerStyle {
     const map = this.map;
     const resolvedStyleLayers = styleLayers ?? map.getStyle().layers ?? [];
     const basemapLayers = this.getBasemapStyleLayers(resolvedStyleLayers);
-    const hasBasemapExtrusion = basemapLayers.some((layer) => layer.type === "fill-extrusion");
+    const hasOccludable = basemapLayers.some((layer) =>
+      OCCLUDABLE_BASEMAP_LAYER_TYPES.has(layer.type),
+    );
     const { occluded, zoomRanges } =
-      this.basemapVisible && hasBasemapExtrusion
-        ? this.computeBasemapExtrusionOcclusion(resolvedStyleLayers)
+      this.basemapVisible && hasOccludable
+        ? this.computeBasemapOcclusion(resolvedStyleLayers)
         : { occluded: new Set<string>(), zoomRanges: [] };
     this.syncBasemapOcclusionZoomListener(zoomRanges);
 
     for (const layer of basemapLayers) {
       try {
-        const visibility =
-          this.basemapVisible && !(layer.type === "fill-extrusion" && occluded.has(layer.id))
-            ? "visible"
-            : "none";
+        const visibility = this.basemapVisible && !occluded.has(layer.id) ? "visible" : "none";
         const current = map.getLayoutProperty(layer.id, "visibility");
         if (current !== visibility && !(current === undefined && visibility === "visible")) {
           map.setLayoutProperty(layer.id, "visibility", visibility);
@@ -729,11 +802,13 @@ export class MapControllerLayers extends MapControllerStyle {
   // (e.g. building-3d) covers them visually (MapLibre's opaquePassCutoff
   // skips them for the opaque pass), but their geometry still writes depth,
   // so any 3D layer drawn later is clipped by that hidden depth (#3874).
+  // With terrain on, the basemap's labels, circles and heatmaps also show
+  // through the raster at high zoom (#781); see OCCLUDABLE_BASEMAP_LAYER_TYPES.
   // Recomputed on sync, story-opacity fades (tracking the target opacity
   // immediately without transition timers), and zoom-bound crossings so the
   // extrusions return once the raster is hidden, faded, out of zoom range,
   // moved below them, or removed.
-  private computeBasemapExtrusionOcclusion(styleLayers: readonly maplibregl.LayerSpecification[]): {
+  private computeBasemapOcclusion(styleLayers: readonly maplibregl.LayerSpecification[]): {
     occluded: Set<string>;
     zoomRanges: BasemapOcclusionZoomRange[];
   } {
@@ -741,17 +816,21 @@ export class MapControllerLayers extends MapControllerStyle {
     const zoomRanges: BasemapOcclusionZoomRange[] = [];
     if (!this.isStyleReady() || !this.map) return { occluded, zoomRanges };
 
-    // Only fully opaque, visible basemap-control rasters count as occluders:
+    // Only fully opaque, visible basemap-control or Esri Wayback imagery
+    // rasters count as occluders:
     // a translucent raster (including one faded by story playback) must not
     // hide buildings. Nor must a transparent overlay (labels, traffic,
     // railways, trails): the catalog adds those at full opacity, but the style
-    // and its buildings show through everywhere they draw nothing.
+    // and its buildings show through everywhere they draw nothing. Nor must
+    // a raster with a blend mode other than normal: it mixes with what is
+    // drawn beneath it, so the basemap still contributes to the result.
     const opaqueRasters = new Set<string>();
     for (const layer of this.syncedLayers) {
       const effectiveOpacity = this.storyOpacities.get(layer.id) ?? layer.opacity;
       if (
-        !isBasemapControlRasterLayer(layer) ||
+        !isBasemapOccluderCandidate(layer) ||
         isTransparentBasemapOverlay(layer) ||
+        isBlending(layer.style?.blendMode) ||
         !layer.visible ||
         effectiveOpacity < 1
       ) {
@@ -770,7 +849,7 @@ export class MapControllerLayers extends MapControllerStyle {
     let rasterAbove = false;
     for (let i = styleLayers.length - 1; i >= 0; i -= 1) {
       const styleLayer = styleLayers[i];
-      if (styleLayer.type === "fill-extrusion" && rasterAbove) {
+      if (OCCLUDABLE_BASEMAP_LAYER_TYPES.has(styleLayer.type) && rasterAbove) {
         occluded.add(styleLayer.id);
       }
       if (styleLayer.type === "raster" && opaqueRasters.has(styleLayer.id)) {
