@@ -23,7 +23,12 @@ import {
   normalizeMapBounds,
 } from "./map-bounds";
 import { resolveMapStyle } from "./basemap-style";
-import { requestInitialMapCrsFrame, setActiveMapCrs, type ResolvedMapCrs } from "./active-map-crs";
+import {
+  notifyMapDisplayCrsChange,
+  requestInitialMapCrsFrame,
+  setActiveMapCrs,
+  type ResolvedMapCrs,
+} from "./active-map-crs";
 import { createMapCrsStyle, registerMapCrs, resolveMapCrs } from "./map-crs";
 import { cameraForMapCrsBox, placeExtentInMapCrs, type MapCrsConverter } from "./map-crs-fit";
 import { MapControllerControls } from "./map-controller-controls";
@@ -533,6 +538,13 @@ export class MapControllerStyle extends MapControllerControls {
       this.showDefaultMap(frame);
       return;
     }
+    // If the user started switching to another CRS and returned to the
+    // already-active CRS before the other CRS resolved, incrementing
+    // `crsGeneration` above already cancelled the pending switch; avoid
+    // redundantly replacing the live style.
+    if (this.activeCrs?.id === desired) {
+      return;
+    }
     const current = () => this.map === map && this.crsGeneration === generation;
     // A CRS that cannot be drawn leaves the default map, with its projection,
     // rather than the blank style or the previous CRS.
@@ -662,6 +674,7 @@ export class MapControllerStyle extends MapControllerControls {
     try {
       if (this.map.getProjection()?.type === desired) return;
       this.map.setProjection({ type: desired });
+      notifyMapDisplayCrsChange();
     } catch {
       this.map.once("idle", () => this.enforceProjection());
     }

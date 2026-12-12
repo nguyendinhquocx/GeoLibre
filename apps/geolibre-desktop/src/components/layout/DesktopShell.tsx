@@ -124,6 +124,7 @@ import { TopToolbar } from "./TopToolbar";
 import type { LayoutOptions } from "../../hooks/useLayoutOptions";
 import type { ThemeMode } from "../../hooks/useThemeMode";
 import type { ProjectUrlLoadState } from "../../hooks/useProjectUrlLoader";
+import { markLayerAsProcessingOutput } from "../../lib/processing-output";
 import { DesktopShellProcessingDialogs } from "./DesktopShellProcessingDialogs";
 import {
   ModelBuilderPanel,
@@ -887,9 +888,10 @@ export function DesktopShell({
                       const file = new File([bytes as BlobPart], fileName ?? `${name}.tif`, {
                         type: "image/tiff",
                       });
-                      await addRasterToMap(createAppAPI(mapControllerRef), file, {
+                      const id = await addRasterToMap(createAppAPI(mapControllerRef), file, {
                         name,
                       });
+                      markLayerAsProcessingOutput(id);
                     }}
                     onAddRasterUrl={(url, name) =>
                       addRasterToMap(createAppAPI(mapControllerRef), url, { name })
@@ -943,6 +945,7 @@ export function DesktopShell({
             <MobileStatusPill
               diagnosticsErrorCount={diagnostics.errorCount}
               diagnosticsWarningCount={diagnostics.warningCount}
+              engineRef={mapControllerRef}
               onOpenDiagnostics={() => setDiagnosticsOpen(true)}
             />
           ) : null}
@@ -1105,6 +1108,7 @@ export function DesktopShell({
             compact={layoutOptions.compact}
             diagnosticsErrorCount={diagnostics.errorCount}
             diagnosticsWarningCount={diagnostics.warningCount}
+            engineRef={mapControllerRef}
             onOpenDiagnostics={() => setDiagnosticsOpen(true)}
           />
         </SectionErrorBoundary>

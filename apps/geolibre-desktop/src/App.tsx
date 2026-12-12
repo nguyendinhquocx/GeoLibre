@@ -16,6 +16,7 @@ import { useProjectUrlLoader } from "./hooks/useProjectUrlLoader";
 import { useDataUrlLoader } from "./hooks/useDataUrlLoader";
 import { useStacUrlLoader } from "./hooks/useStacUrlLoader";
 import { useBeforeUnloadGuard } from "./hooks/useBeforeUnloadGuard";
+import { useDesktopWebviewGuard } from "./hooks/useDesktopWebviewGuard";
 import { useRecentProjectsPersistence } from "./hooks/useRecentProjectsPersistence";
 import { useLayerLibraryPersistence } from "./hooks/useLayerLibraryPersistence";
 import { useLastBasemapPersistence } from "./hooks/useLastBasemapPersistence";
@@ -32,6 +33,7 @@ import { useGroupDeploymentPolicy } from "./hooks/useGroupDeploymentPolicy";
 import { useUiProfileBootstrap } from "./hooks/useUiProfileBootstrap";
 import { useUndoRedoShortcuts } from "./hooks/useUndoRedoShortcuts";
 import { useWhiteboxToolUrl } from "./hooks/useWhiteboxToolUrl";
+import { useWindowTitle } from "./hooks/useWindowTitle";
 import { createAppAPI } from "./hooks/usePlugins";
 import { languageDirection } from "./i18n/languages";
 
@@ -71,6 +73,8 @@ export default function App() {
   useRuntimeEnvironmentVariables();
   useUndoRedoShortcuts();
   useBeforeUnloadGuard();
+  useWindowTitle(startupProjectSettled);
+  useDesktopWebviewGuard();
   useWhiteboxToolUrl();
   useEditOutboxRunner();
   return (

@@ -9,6 +9,8 @@
 import {
   adaptBboxTemplateToCrs,
   MAP_CRS_CHANGE_EVENT,
+  MAP_DISPLAY_CRS_EVENT,
+  setActiveMapCrsInfo,
   type MapCrsBasemap,
   type MapCrsTileMatrixSet,
 } from "@geolibre/core";
@@ -48,6 +50,15 @@ export function notifyMapCrsChange(): void {
 }
 
 /**
+ * Tell display-label listeners that the engine's live projection or spatial
+ * reference may have changed without entering/leaving a MapLibre custom CRS.
+ */
+export function notifyMapDisplayCrsChange(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(MAP_DISPLAY_CRS_EVENT));
+}
+
+/**
  * Record the CRS a map is drawn in, for layer sync to read.
  *
  * Args:
@@ -56,8 +67,17 @@ export function notifyMapCrsChange(): void {
  */
 export function setActiveMapCrs(map: maplibregl.Map, crs: ResolvedMapCrs | null): void {
   const previous = activeCrsByMap.get(map) ?? null;
-  if (crs) activeCrsByMap.set(map, crs);
-  else activeCrsByMap.delete(map);
+  if (crs) {
+    activeCrsByMap.set(map, crs);
+    setActiveMapCrsInfo(map, {
+      code: crs.code,
+      definition: crs.definition,
+      tileMatrixSet: crs.tileMatrixSet,
+    });
+  } else {
+    activeCrsByMap.delete(map);
+    setActiveMapCrsInfo(map, null);
+  }
   if (previous !== crs) notifyMapCrsChange();
 }
 

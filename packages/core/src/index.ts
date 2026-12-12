@@ -10,6 +10,8 @@ export {
 } from "./geo-editor-settings";
 export * from "./types";
 export * from "./tile-address";
+export * from "./wms-tile-response";
+export * from "./wmts-capabilities";
 export * from "./diagram";
 export * from "./marker-shape";
 export * from "./hyperlink";
@@ -76,6 +78,7 @@ export * from "./layer-style-file";
 export * from "./layers-file";
 export * from "./layer-groups";
 export * from "./pixel-format";
+export * from "./processing-output-status";
 export * from "./s3";
 export * from "./print-layout-config";
 export { createSampleStoryMap } from "./storymap-sample";
@@ -183,6 +186,9 @@ export {
   withGeocodeRetry,
   type GeocodeRetry,
   type GeocodeRetryOptions,
+  runGeocodeBatch,
+  type GeocodeBatchOptions,
+  type GeocodeBatchStop,
   buildForwardGeocodeUrl,
   buildReverseGeocodeUrl,
   geocodeMatchToFeature,

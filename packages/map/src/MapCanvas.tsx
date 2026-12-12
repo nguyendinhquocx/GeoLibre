@@ -14,6 +14,7 @@ import {
   isDuckDBQueryLayer,
   isMapClickClaimed,
   isPopupClickEnabled,
+  MAP_CRS_CHANGE_EVENT,
   comparePinFor,
   wantsHoverTooltip,
   NETCDF_IMAGE_SOURCE_KIND,
@@ -28,6 +29,7 @@ import * as maplibregl from "maplibre-gl";
 import type { Feature } from "geojson";
 import { memo, useEffect, useMemo, useRef } from "react";
 import { circleLayerId, markerLayerId } from "./geojson-loader";
+import { getActiveMapCrs } from "./active-map-crs";
 import { identifyStyleLayerIds } from "./identify-layer-ids";
 import {
   attachFeatureSelection,
@@ -79,7 +81,11 @@ import {
 import { applySelectionHighlight, resolveHighlightIds, selectionFitKey } from "./map-selection";
 import { createMapResizeScheduler } from "./map-resize";
 import { useBasemapLabelLanguage } from "./use-basemap-label-language";
-import { type MapDiagnosticEvent, summarizeDiagnosticTile } from "./map-diagnostic";
+import {
+  type MapDiagnosticEvent,
+  summarizeDiagnosticError,
+  summarizeDiagnosticTile,
+} from "./map-diagnostic";
 import "maplibre-gl/dist/maplibre-gl.css";
 import "maplibre-gl-layer-control/style.css";
 import "./layer-control-overrides.css";
@@ -251,7 +257,7 @@ function mapErrorDiagnosticEvent(event: maplibregl.ErrorEvent): MapDiagnosticEve
       dataType: eventRecord?.dataType,
       sourceDataType: eventRecord?.sourceDataType,
       tile: summarizeDiagnosticTile(eventRecord?.tile),
-      error: event.error,
+      error: summarizeDiagnosticError(event.error),
     }),
     source,
     status,
@@ -317,6 +323,18 @@ export const MapCanvas = memo(function MapCanvas({
   // without re-creating the map when the consent flag changes.
   const canUseRemoteElevationRef = useRef<() => boolean>(() => true);
   canUseRemoteElevationRef.current = canUseRemoteElevation ?? (() => false);
+
+  const restoreAfterStyleLoad = (target: MapController | null) => {
+    if (!target) return;
+    const state = useAppStore.getState();
+    target.setBasemapVisible(state.basemapVisible);
+    target.setBasemapOpacity(state.basemapOpacity);
+    target.highlightFeature(
+      state.layers.find((layer) => layer.id === state.selectedLayerId),
+      resolveHighlightIds(state),
+    );
+    onControllerReadyRef.current?.();
+  };
 
   // loadProject resets the readout, but a lookup already in flight for the
   // previous project would repaint it a moment later -- including Earth to
@@ -461,15 +479,8 @@ export const MapCanvas = memo(function MapCanvas({
     };
     map.getContainer().addEventListener("click", handleProjectionControlClick);
     map.on("load", () => {
-      const state = useAppStore.getState();
-      mc.setBasemapVisible(state.basemapVisible);
-      mc.setBasemapOpacity(state.basemapOpacity);
-      mc.highlightFeature(
-        state.layers.find((layer) => layer.id === state.selectedLayerId),
-        resolveHighlightIds(state),
-      );
       updateView();
-      onControllerReadyRef.current?.();
+      restoreAfterStyleLoad(mc);
     });
 
     const disposeResizeScheduler = createMapResizeScheduler({
@@ -477,7 +488,38 @@ export const MapCanvas = memo(function MapCanvas({
       container: containerRef.current,
     });
 
+    // When `mapCrs` changes (e.g. switching to or from EPSG:2056), MapController
+    // swaps the map style directly without changing `basemapStyleUrl`. Notify
+    // `onControllerReady` once the replacement style finishes loading so plugin
+    // raster/vector/effect layers are restored onto the new style instead of
+    // disappearing. If a basemap change happens concurrently, both `style.load`
+    // listeners may fire for the same swap, which is idempotent.
+    let lastCrsId = getActiveMapCrs(map)?.id ?? null;
+    let crsStyleLoadPending = false;
+    const handleCrsStyleLoad = () => {
+      if (!crsStyleLoadPending) return;
+      crsStyleLoadPending = false;
+      restoreAfterStyleLoad(mc);
+    };
+    const handleMapCrsChange = () => {
+      // Only react when this map instance's own active CRS ID changed.
+      const nextCrsId = getActiveMapCrs(map)?.id ?? null;
+      if (nextCrsId === lastCrsId) return;
+      lastCrsId = nextCrsId;
+      crsStyleLoadPending = true;
+      map.off("style.load", handleCrsStyleLoad);
+      map.once("style.load", handleCrsStyleLoad);
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener(MAP_CRS_CHANGE_EVENT, handleMapCrsChange);
+    }
+
     return () => {
+      crsStyleLoadPending = false;
+      if (typeof window !== "undefined") {
+        window.removeEventListener(MAP_CRS_CHANGE_EVENT, handleMapCrsChange);
+      }
+      map.off("style.load", handleCrsStyleLoad);
       disposeResizeScheduler();
       pointerElevation.dispose();
       map.getContainer().removeEventListener("click", handleProjectionControlClick);
@@ -496,14 +538,7 @@ export const MapCanvas = memo(function MapCanvas({
     if (!map || prevBasemap.current === basemapStyleUrl) return;
     prevBasemap.current = basemapStyleUrl;
     map.once("style.load", () => {
-      const state = useAppStore.getState();
-      controller.current?.setBasemapVisible(state.basemapVisible);
-      controller.current?.setBasemapOpacity(state.basemapOpacity);
-      controller.current?.highlightFeature(
-        state.layers.find((layer) => layer.id === state.selectedLayerId),
-        resolveHighlightIds(state),
-      );
-      onControllerReadyRef.current?.();
+      restoreAfterStyleLoad(controller.current);
     });
     controller.current?.setStyle(basemapStyleUrl);
     // Switching the active body without moving the camera -- the planet switcher
