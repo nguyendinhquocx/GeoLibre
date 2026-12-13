@@ -2,10 +2,15 @@ import { isDuckDBQueryLayer, useAppStore, type GeoLibreLayer } from "@geolibre/c
 import { getDuckDBLayerRows } from "@geolibre/plugins/maplibre-duckdb";
 import { useMemo } from "react";
 import { coerceNumericStringRows, type ChartRow } from "../lib/attribute-charts";
+import {
+  computeGeometryBBox,
+  resolveFeatureHighlightId,
+  type SpatialChartRow,
+} from "../lib/dashboard-brush";
 
 export interface LayerChartData {
-  /** Attribute rows for charting (just the property bag each chart needs). */
-  rows: ChartRow[];
+  /** Attribute rows for charting, with optional featureId and 2D bbox for extent filtering. */
+  rows: SpatialChartRow[];
   /** Distinct property keys discovered across the rows, in first-seen order. */
   columns: string[];
   /** The layer's display name (empty when the layer is missing). */
@@ -30,17 +35,33 @@ export function isChartableLayer(layer: GeoLibreLayer | null | undefined): boole
   return Boolean(layer && (isDuckDBQueryLayer(layer) || layer.geojson));
 }
 
-function buildLayerChartData(layer: GeoLibreLayer | null): LayerChartData {
+export function buildLayerChartData(layer: GeoLibreLayer | null): LayerChartData {
   if (!layer) return EMPTY;
   // Mirror the attribute table's two row sources: DuckDB query layers fetch
   // their rows from the plugin's cache, every other vector layer reads its
   // features straight off `layer.geojson`.
-  const sourceRows: ChartRow[] = isDuckDBQueryLayer(layer)
-    ? getDuckDBLayerRows(layer.id).map((row) => ({ properties: row.properties }))
-    : (layer.geojson?.features ?? []).map((feature) => ({
+  const duckDb = isDuckDBQueryLayer(layer);
+  const duckRows = duckDb ? getDuckDBLayerRows(layer.id) : null;
+  const rawFeatures = duckDb ? null : (layer.geojson?.features ?? []);
+  const sourceRows: ChartRow[] = duckRows
+    ? duckRows.map((row) => ({ properties: row.properties }))
+    : rawFeatures!.map((feature) => ({
         properties: (feature.properties ?? {}) as Record<string, unknown>,
       }));
-  const rows = coerceNumericStringRows(sourceRows);
+  const coerced = coerceNumericStringRows(sourceRows);
+  const rows: SpatialChartRow[] = rawFeatures
+    ? coerced.map((row, index) => ({
+        properties: row.properties,
+        featureId: resolveFeatureHighlightId(rawFeatures[index], index),
+        bbox: computeGeometryBBox(rawFeatures[index]?.geometry),
+      }))
+    : coerced.map((row, index) => {
+        const duckRow = duckRows?.[index];
+        return {
+          properties: row.properties,
+          featureId: duckRow?.featureId ?? String(index),
+        };
+      });
 
   const keys = new Set<string>();
   for (const row of rows) {

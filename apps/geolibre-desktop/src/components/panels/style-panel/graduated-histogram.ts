@@ -1,4 +1,4 @@
-import type { VectorStyleStop } from "@geolibre/core";
+import { interpolateRampColors, type VectorStyleStop } from "@geolibre/core";
 
 export interface HistogramBin {
   /** Inclusive lower bound of this bin. */
@@ -20,7 +20,60 @@ export interface GraduatedHistogramData {
   maxCount: number;
   totalCount: number;
   /** Normalized `[0, 1]` horizontal positions for each numeric stop threshold. */
-  breakPositions: Array<{ value: number; position: number; color: string }>;
+  breakPositions: Array<{ stopIndex: number; value: number; position: number; color: string }>;
+}
+
+/** Round a dragged histogram break value to sensible precision for the data span. */
+export function roundHistogramBreakValue(value: number, span: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (!Number.isFinite(span) || span <= 0) return value;
+  const magnitude = Math.floor(Math.log10(span));
+  if (magnitude < -4) {
+    return Number(value.toPrecision(4));
+  }
+  const decimals = Math.max(0, Math.min(10, 3 - magnitude));
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+/**
+ * Clamp a dragged stop break value within `[min, max]` and strictly between
+ * its immediate lower and upper numeric neighbor stops so class breaks never
+ * invert or collide while dragging. Uses a neighbor-aware gap so tightly
+ * clustered breaks can still move freely.
+ */
+export function clampDraggedBreakValue(
+  stops: readonly VectorStyleStop[],
+  stopIndex: number,
+  rawValue: number,
+  min: number,
+  max: number,
+): number {
+  const span = max - min;
+  if (!Number.isFinite(rawValue) || !Number.isFinite(span) || span <= 0) {
+    return Number(stops[stopIndex]?.value ?? min);
+  }
+  const indexed = stops
+    .map((stop, idx) => ({ idx, value: Number(stop.value) }))
+    .filter((item) => Number.isFinite(item.value))
+    .sort((a, b) => a.value - b.value || a.idx - b.idx);
+  const pos = indexed.findIndex((item) => item.idx === stopIndex);
+  const rawLower = pos > 0 ? Math.max(min, indexed[pos - 1].value) : min;
+  const rawUpper =
+    pos >= 0 && pos < indexed.length - 1 ? Math.min(max, indexed[pos + 1].value) : max;
+  const localSpan = rawUpper - rawLower;
+  if (localSpan <= 0) {
+    return Number(stops[stopIndex]?.value ?? min);
+  }
+  const epsilon = Math.min(span * 0.002, localSpan * 0.05);
+  const lower = pos > 0 ? rawLower + epsilon : min;
+  const upper = pos >= 0 && pos < indexed.length - 1 ? rawUpper - epsilon : max;
+  if (lower > upper) {
+    return Number(stops[stopIndex]?.value ?? min);
+  }
+  const clamped = Math.max(lower, Math.min(upper, rawValue));
+  const rounded = roundHistogramBreakValue(clamped, Math.min(span, localSpan));
+  return Math.max(lower, Math.min(upper, rounded));
 }
 
 /**
@@ -79,9 +132,9 @@ export function computeGraduatedHistogram(
   if (min === max) {
     const color = colorForGraduatedValue(min, stops);
     const breakPositions = stops
-      .map((s) => ({ value: Number(s.value), color: s.color }))
+      .map((s, stopIndex) => ({ stopIndex, value: Number(s.value), color: s.color }))
       .filter((s) => Number.isFinite(s.value) && s.value === min)
-      .map((s) => ({ value: s.value, position: 0.5, color: s.color }));
+      .map((s) => ({ stopIndex: s.stopIndex, value: s.value, position: 0.5, color: s.color }));
     return {
       bins: [{ min, max, count: numeric.length, midpoint: min, color }],
       min,
@@ -118,10 +171,11 @@ export function computeGraduatedHistogram(
   }
 
   const breakPositions = stops
-    .map((s) => ({ value: Number(s.value), color: s.color }))
+    .map((s, stopIndex) => ({ stopIndex, value: Number(s.value), color: s.color }))
     .filter((s) => Number.isFinite(s.value) && s.value >= min && s.value <= max)
-    .sort((a, b) => a.value - b.value)
+    .sort((a, b) => a.value - b.value || a.stopIndex - b.stopIndex)
     .map((s) => ({
+      stopIndex: s.stopIndex,
       value: s.value,
       position: (s.value - min) / span,
       color: s.color,
@@ -135,4 +189,21 @@ export function computeGraduatedHistogram(
     totalCount: numeric.length,
     breakPositions,
   };
+}
+
+/**
+ * Map an existing list of `stops` onto colors interpolated by `@geolibre/core`'s
+ * `interpolateRampColors` so live hover-to-preview matches committed ramp
+ * selection identically.
+ */
+export function recolorStopsWithRamp(
+  stops: readonly VectorStyleStop[],
+  colorRamp: string,
+): VectorStyleStop[] {
+  if (stops.length === 0) return [];
+  const colors = interpolateRampColors(colorRamp, stops.length);
+  return stops.map((stop, idx) => ({
+    ...stop,
+    color: colors[idx] ?? stop.color,
+  }));
 }

@@ -5,6 +5,8 @@ import {
   getGoogleMapsApiKey,
   GOOGLE_MAPS_API_KEY_HEADER,
   googleMapsApiKeyHeaderValue,
+  isArcgisI3sSceneLayerUrl,
+  isArcgisViewUnsupportedTilesetUrl,
   isGooglePhotorealisticTilesetUrl,
   nonEmptyRecord,
   persistedThreeDTilesRequestHeaders,
@@ -38,7 +40,6 @@ import {
   applyThreeDTilesTilesetMemoryLimit,
   arcgisI3sSceneLayerName,
   createArcgisI3sStoreLayer,
-  isArcgisI3sSceneLayerUrl,
   restoreArcgisI3sTilesLayers,
   THREE_D_TILES_DECK_LOAD_OPTIONS,
 } from "./arcgis-i3s-tiles";
@@ -1009,7 +1010,7 @@ function installGooglePhotorealisticTilesPanelHandlers(
       if (
         // eslint-disable-next-line local/no-renderer-kind-checks -- the ArcGIS deck bridge has no Google or I3S tiles
         activeThreeDTilesRenderer() === "arcgis" &&
-        (isGooglePhotorealisticTilesetUrl(url) || isArcgisI3sSceneLayerUrl(url))
+        isArcgisViewUnsupportedTilesetUrl(url)
       ) {
         event.preventDefault();
         event.stopImmediatePropagation();

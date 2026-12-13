@@ -13,7 +13,9 @@ import {
   i3sGroundOffset,
   mergeI3sBuildingSelection,
   type GeoLibreLayer,
+  urlTokenParam,
   useAppStore,
+  withoutUrlTokenParams,
 } from "@geolibre/core";
 import {
   I3S_LAYER_DOCUMENT_RE,
@@ -24,6 +26,7 @@ import {
   visibleI3sBuildingSublayers,
   type I3sBuildingState,
 } from "./i3s-building";
+import { loadI3sLoader } from "./i3s-loader";
 import { createI3sMeshLayerClass, type I3sMeshLayerLuma } from "./i3s-mesh-layer";
 import { applyTilesetAltitudeOffset, type PositionedTileset } from "./tiles-altitude-offset";
 import type { Layer } from "@deck.gl/core";
@@ -114,6 +117,33 @@ export const THREE_D_TILES_DECK_LOAD_OPTIONS = {
 export const I3S_LOADER_OPTIONS = { coordinateSystem: "lnglat-offsets" } as const;
 
 /**
+ * The I3S loader options for one scene layer URL.
+ *
+ * The loader asks for the layer document at the URL as given, query included,
+ * but builds every later request (node pages, nodes, geometry, textures,
+ * attributes) from the URL without its query, and adds a token to those only
+ * from `i3s.token`. So a token in the URL is passed on there as well. Each of
+ * those requests is the layer URL with a path appended, so the token goes only
+ * to the layer's own host, whatever the scene's documents name. The token is
+ * read as ArcGIS reads one (see `urlTokenParam`): the first with a value, its
+ * name in any case or percent-encoding. It is passed on decoded, since
+ * Tileset3D encodes it; `i3sResourceFetch` encodes it where the loader adds it
+ * as it is.
+ *
+ * @param url - The scene layer URL the loader is given.
+ * @returns The shared options, plus the URL's `token` when it has one.
+ */
+function i3sLoaderOptions(url: string): typeof I3S_LOADER_OPTIONS & { readonly token?: string } {
+  let token: string | undefined;
+  try {
+    token = urlTokenParam(new URL(url));
+  } catch {
+    // Not an absolute URL, so there is no token to pass on.
+  }
+  return token ? { ...I3S_LOADER_OPTIONS, token } : I3S_LOADER_OPTIONS;
+}
+
+/**
  * Ask an ArcGIS Server for a Scene Layer document as JSON.
  *
  * A server answers `.../SceneServer/layers/<n>` with its HTML REST page unless
@@ -137,23 +167,83 @@ export function i3sDocumentRequestUrl(url: string): string {
   return parsed.toString();
 }
 
-/** `fetch` for the I3S loader: layer documents as JSON, everything else as asked. */
-function fetchI3sResource(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  if (typeof input === "string" || input instanceof URL) {
-    return fetch(i3sDocumentRequestUrl(input instanceof URL ? input.href : input), init);
+/**
+ * `fetch` for one scene layer's I3S loader: layer documents as JSON, a token
+ * the loader appends sent encoded, everything else as asked, and each response
+ * handed back without a token in its URL.
+ *
+ * loaders.gl builds a legacy (I3S 1.6) node's geometry, texture and attribute
+ * URLs by appending their paths to the URL its document came from, query and
+ * all, so with the token there each path landed inside the token's value
+ * (`.../nodes/root?token=abc/./geometries/0`). It adds the token to those
+ * requests itself, from `i3s.token`.
+ *
+ * The I3S loader appends `?token=` and the token as they are, unencoded, to
+ * the requests it builds (node pages, a legacy layer's root node, textures),
+ * while Tileset3D encodes the token it adds to the rest. So a token with a
+ * `+`, `&`, `#` or `%` in it reached the server changed from the loader's
+ * requests (a `+` read as a space, a `%` as an escape, and an `&` or `#`
+ * cutting it short), and those are sent encoded here.
+ *
+ * The token is looked for at the URL's end, where the loader puts it, not
+ * anywhere in the URL: Tileset3D's encoded token can start with the raw one
+ * (it sends `a%25` as `a%2525`), which a match anywhere would encode again.
+ * The drift tests in `tests/arcgis-i3s-tiles.test.ts` fail if a loaders.gl
+ * version puts the token anywhere else (see `docs/maintenance.md`).
+ *
+ * @param token - The token the loader has in `i3s.token`, if any.
+ * @returns The `fetch` for the loader's `core.fetch`.
+ */
+function i3sResourceFetch(
+  token: string | undefined,
+): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> {
+  const appended = token === undefined ? undefined : `?token=${token}`;
+  const encoded = token === undefined ? "" : `?token=${encodeURIComponent(token)}`;
+  const requestUrl = (url: string): string =>
+    i3sDocumentRequestUrl(
+      appended !== undefined && url.endsWith(appended)
+        ? url.slice(0, -appended.length) + encoded
+        : url,
+    );
+  return async (input, init) => {
+    const response =
+      typeof input === "string" || input instanceof URL
+        ? await fetch(requestUrl(input instanceof URL ? input.href : input), init)
+        : // Keep a Request's own method, headers and body; only its URL changes.
+          await fetch(new Request(requestUrl(input.url), input), init);
+    return withoutTokenInUrl(response);
+  };
+}
+
+/**
+ * The response, or a copy whose `url` has no `token` parameter when it had one,
+ * read as `withoutUrlTokenParams` reads it.
+ *
+ * A Response's `url` is read-only, and some fetch wrappers (Tauri's HTTP plugin)
+ * pin their own on the response, so the new URL goes on a copy. The copy keeps
+ * the response's `redirected` and `type` too, which a new Response can't take.
+ */
+function withoutTokenInUrl(response: Response): Response {
+  // An opaque or error response has status 0, which a new Response can't take,
+  // and no body for the loader to read anyway.
+  if (response.status === 0) return response;
+  let url: string | null;
+  try {
+    url = withoutUrlTokenParams(new URL(response.url));
+  } catch {
+    return response; // No URL to read, as for a response built in code.
   }
-  // Keep a Request's own method, headers and body; only its URL changes.
-  return fetch(new Request(i3sDocumentRequestUrl(input.url), input), init);
+  if (url === null) return response;
+  return Object.defineProperties(new Response(response.body, response), {
+    url: { value: url },
+    redirected: { value: response.redirected },
+    type: { value: response.type },
+  });
 }
 
 // ~1s at 60fps, matching GOOGLE_TILES_MAX_MOUNT_RETRIES so a slow project
 // restore has the same budget to wait for the map before giving up.
 const I3S_MAX_MOUNT_RETRIES = 60;
-
-// A Scene Layer service endpoint: ".../SceneServer" optionally followed by
-// "/layers/<n>". Covers ArcGIS Online (*.arcgis.com), ArcGIS Enterprise
-// portals, and hosted feature/scene services.
-const I3S_SCENE_SERVER_RE = /\/SceneServer(\/|$|\?|#)/i;
 
 let i3sOverlay: MapboxOverlay | null = null;
 let i3sOverlayMounted = false;
@@ -213,20 +303,8 @@ let i3sMountRetries = 0;
 let i3sMountGaveUp = false;
 /** Ref-counted mercator lock key for this overlay (see map-projection-utils). */
 const I3S_PROJECTION_LOCK_KEY = ARCGIS_I3S_SOURCE_KIND;
-// I3SLoader is loaded lazily (it pulls in a fair amount of parsing code) the
-// first time an I3S layer is rendered, and cached here.
-let i3sLoaderPromise: Promise<unknown> | null = null;
+// The I3SLoader, once `loadI3sLoader` (i3s-loader.ts) has loaded it.
 let i3sLoader: unknown = null;
-
-/**
- * Whether a URL points at an ArcGIS I3S Scene Layer service.
- *
- * @param url The URL entered in the 3D Tiles panel.
- * @returns True for a `.../SceneServer[/layers/N]` endpoint.
- */
-export function isArcgisI3sSceneLayerUrl(url: string): boolean {
-  return I3S_SCENE_SERVER_RE.test(url.trim());
-}
 
 /**
  * A friendly default layer name for an I3S URL: the service name (the path
@@ -424,20 +502,6 @@ async function runEnsureArcgisI3sTilesOverlay(app: GeoLibreAppAPI): Promise<void
   renderArcgisI3sTilesLayers();
 }
 
-/** Lazily import the I3SLoader from @loaders.gl/i3s. */
-function loadI3sLoader(): Promise<unknown> {
-  // Clear the cache on failure so a transient chunk-load error (flaky network,
-  // stale CDN after a deploy, ad blocker) doesn't permanently break the feature
-  // — the next add/restore can retry instead of awaiting a rejected promise.
-  i3sLoaderPromise ??= import("@loaders.gl/i3s")
-    .then((m) => m.I3SLoader)
-    .catch((error) => {
-      i3sLoaderPromise = null;
-      throw error;
-    });
-  return i3sLoaderPromise;
-}
-
 /**
  * Synchronize the mounted deck.gl I3S overlay with the store's current I3S
  * layers, probing any unprobed layers and tearing the overlay down when the
@@ -598,7 +662,11 @@ export function buildArcgisI3sTilesDeckLayer(
 ): Layer | null {
   const { deckGL, loader, meshLayer } = deps;
   if (!deckGL || !loader) return null;
-  const url = sublayer?.url ?? (typeof layer.source.url === "string" ? layer.source.url : "");
+  const sourceUrl = i3sLayerUrl(layer);
+  // The loader reads a scene layer only from its `.../layers/<n>` document,
+  // with no trailing slash, so a service root is drawn from its layer 0, the one
+  // the kind probe reads.
+  const url = sublayer?.url ?? (sourceUrl && (i3sLayerDocumentUrl(sourceUrl) ?? sourceUrl));
   if (!url) return null;
   const offset = i3sVerticalOffset(layer, deps.terrain ?? i3sMapHasTerrain());
   const baseId = sublayer ? `${layer.id}-deck-${sublayer.id}` : `${layer.id}-deck`;
@@ -606,6 +674,7 @@ export function buildArcgisI3sTilesDeckLayer(
   const Tile3DLayer = deckGL.geoLayers.Tile3DLayer as unknown as new (
     props: Record<string, unknown>,
   ) => Layer;
+  const i3s = i3sLoaderOptions(url);
 
   return new Tile3DLayer({
     // The offset is applied once, when the tileset loads, so a new offset needs
@@ -619,8 +688,8 @@ export function buildArcgisI3sTilesDeckLayer(
     // two layers share one loadOptions reference.
     loadOptions: {
       ...THREE_D_TILES_DECK_LOAD_OPTIONS,
-      core: { ...THREE_D_TILES_DECK_LOAD_OPTIONS.core, fetch: fetchI3sResource },
-      i3s: I3S_LOADER_OPTIONS,
+      core: { ...THREE_D_TILES_DECK_LOAD_OPTIONS.core, fetch: i3sResourceFetch(i3s.token) },
+      i3s,
     },
     opacity: layer.opacity,
     pickable: false,

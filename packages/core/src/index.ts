@@ -57,6 +57,7 @@ export * from "./layer-filters";
 export * from "./level-filter";
 export * from "./zip-directory";
 export * from "./sql-lexer";
+export * from "./private-host";
 export * from "./imdf-detect";
 export * from "./capabilities";
 export * from "./deployment-capabilities";
@@ -277,6 +278,8 @@ export {
 export {
   GOOGLE_MAPS_API_KEY_HEADER,
   googleMapsApiKeyHeaderValue,
+  isArcgisI3sSceneLayerUrl,
+  isArcgisViewUnsupportedTilesetUrl,
   isGooglePhotorealisticTilesetUrl,
   nonEmptyRecord,
   persistedThreeDTilesRequestHeaders,
@@ -314,7 +317,9 @@ export {
   redactProjectCredentials,
   redactUrlCredentials,
   urlHasCredentials,
+  urlTokenParam,
   setRegistryPublishableSettings,
+  withoutUrlTokenParams,
   type CredentialRedactionResult,
 } from "./credentials";
 export { excludeHiddenFieldsFromGeojson, excludeHiddenFieldsFromProject } from "./visibility";
@@ -354,3 +359,7 @@ export * from "./vector-diff";
 export * from "./reactive-dataflow";
 export * from "./warehouse-pushdown";
 export * from "./streaming-layer";
+export * from "./bivariate-cartography";
+export * from "./print-layout-tokens";
+export * from "./embedding-analytics";
+export * from "./change-detection";

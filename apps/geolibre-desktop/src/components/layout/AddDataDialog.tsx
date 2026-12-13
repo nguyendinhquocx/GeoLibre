@@ -21,6 +21,8 @@ import { GeoBoundariesSource } from "./add-data/sources/GeoBoundariesSource";
 import { GeoRssSource } from "./add-data/sources/GeoRssSource";
 import { GpxSource } from "./add-data/sources/GpxSource";
 import { IcebergSource } from "./add-data/sources/IcebergSource";
+import { StreamingSource } from "./add-data/sources/StreamingSource";
+import { WarehouseSource } from "./add-data/sources/WarehouseSource";
 import { RasterSource } from "./add-data/sources/RasterSource";
 import { ZarrSource } from "./add-data/sources/ZarrSource";
 import { PmtilesSource } from "./add-data/sources/PmtilesSource";
@@ -150,7 +152,7 @@ function renderSource(
     case "photos":
       return <PhotosSource />;
     case "raster":
-      return <RasterSource />;
+      return <RasterSource initialUrl={initialUrl} />;
     case "zarr":
       return <ZarrSource initialUrl={initialUrl} />;
     case "pmtiles":
@@ -167,6 +169,10 @@ function renderSource(
       return <MssqlSource initialMssql={initialMssql} />;
     case "iceberg":
       return <IcebergSource />;
+    case "warehouse":
+      return <WarehouseSource initialUrl={initialUrl} />;
+    case "streaming":
+      return <StreamingSource initialUrl={initialUrl} />;
     case "video":
       return <VideoSource />;
     case "deckgl-viz":

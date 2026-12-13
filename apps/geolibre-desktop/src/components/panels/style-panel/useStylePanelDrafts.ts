@@ -31,6 +31,24 @@ import {
 const VECTOR_TILE_SAMPLE_TIMEOUT_MS = 6000;
 
 /**
+ * Expected signature of a transient live hover-preview (or its restore) write
+ * issued by `VectorSymbologySection`. `useStylePanelDrafts` skips re-seeding
+ * drafts ONLY when the incoming layer style matches this exact signature, so
+ * any intervening Undo or external edit still re-seeds drafts immediately.
+ */
+interface StylePreviewSignature {
+  layerId: string;
+  colorRamp: string;
+  stopsJson: string;
+}
+
+let expectedStylePreviewSignature: StylePreviewSignature | null = null;
+
+export function setExpectedStylePreviewSignature(sig: StylePreviewSignature | null): void {
+  expectedStylePreviewSignature = sig;
+}
+
+/**
  * Per-layer draft state for the Style panel: the unapplied vector symbology
  * and extrusion edits, the insert-below selection, the attribute samples that
  * classification and proportional sizing read for tiled layers, and the
@@ -153,6 +171,23 @@ export function useStylePanelDrafts(
       setVectorStyleError(null);
       setExtrusionError(null);
       return;
+    }
+
+    if (
+      expectedStylePreviewSignature &&
+      expectedStylePreviewSignature.layerId === layer.id &&
+      draftLayerId === layer.id &&
+      styleValue(layer.style, "vectorStyleColorRamp") === expectedStylePreviewSignature.colorRamp &&
+      JSON.stringify(styleValue(layer.style, "vectorStyleStops")) ===
+        expectedStylePreviewSignature.stopsJson
+    ) {
+      // Consume once so any subsequent committed change (e.g. Undo on extrusion
+      // scale) still re-seeds drafts cleanly.
+      expectedStylePreviewSignature = null;
+      return;
+    }
+    if (expectedStylePreviewSignature?.layerId === layer.id) {
+      expectedStylePreviewSignature = null;
     }
 
     setDraftLayerId(layer.id);

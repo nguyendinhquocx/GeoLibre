@@ -1,0 +1,381 @@
+import { redactUrlCredentials, urlHasCredentials, useAppStore } from "@geolibre/core";
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  ScrollArea,
+} from "@geolibre/ui";
+import { ArrowRight, Database, Globe2, Link2, Search, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { useMapCapabilities } from "../../hooks/useMapCapabilities";
+import {
+  supportsAddDataRenderer,
+  unsupportedAddDataTitleKey,
+  unsupportedDetectedUrlTitleKey,
+} from "../../lib/add-data-renderer";
+import { masHidesDataSource } from "../../lib/mas-build";
+import { notify } from "../../lib/notify";
+import {
+  DATA_SOURCE_CATALOG,
+  DATA_SOURCE_SECTION_LABEL_KEYS,
+  DATA_SOURCE_SECTION_ORDER,
+} from "../../lib/ui-profile";
+import { sniffDataUrl, type SniffedTargetKind } from "../../lib/url-sniffer";
+import {
+  OPEN_ADD_DATA_HUB_EVENT,
+  openAddData,
+  type OpenAddDataHubDetail,
+} from "./add-data/open-add-data";
+import type { AddDataKind } from "./add-data/types";
+import type { AddLayerHandlers } from "./toolbar/constants";
+
+/**
+ * Catalog entries the URL sniffer never returns, which the hub still opens from
+ * its list of sources.
+ */
+type CatalogOnlyTarget = "geoparquet" | "flatgeobuf" | "spaceborne-lidar" | "duckdb";
+
+/** Add Data dialog forms that open empty, with no way to hand them a URL. */
+const FORMS_OPEN_EMPTY: readonly AddDataKind[] = [
+  "gpx",
+  "georss",
+  "delimited-text",
+  "video",
+  "cityjson",
+];
+
+interface AddDataHubDialogProps {
+  addLayer: AddLayerHandlers;
+  disabled?: boolean;
+  onSelectAddDataKind: (kind: AddDataKind) => void;
+  onAddGltfModel: () => void;
+  onOpenOsmPbfDialog: () => void;
+  onOpenTilePackageDialog: () => void;
+}
+
+/**
+ * Universal URL-Sniffing and searchable Add Data Hub modal.
+ * Lets users paste any geospatial URL (COG, PMTiles, Zarr, STAC, WMS/WMTS/WFS,
+ * ArcGIS REST, XYZ, WebSocket/MQTT/SSE/SensorThings, GeoJSON/Parquet) for
+ * instant client-side auto-detection, or search across all supported sources.
+ */
+export function AddDataHubDialog({
+  addLayer,
+  disabled = false,
+  onSelectAddDataKind,
+  onAddGltfModel,
+  onOpenOsmPbfDialog,
+  onOpenTilePackageDialog,
+}: AddDataHubDialogProps) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const layerCount = useAppStore((s) => s.layers.length);
+  const renderer = useAppStore((s) => s.primaryRenderer);
+  const canAddData = useAppStore((s) => s.deploymentCapabilities.has("data:add"));
+  const capabilities = useMapCapabilities();
+  const effectivelyDisabled = disabled || !canAddData;
+
+  useEffect(() => {
+    if (effectivelyDisabled) return;
+    const handleOpen = (event: Event) => {
+      const detail = (event as CustomEvent<OpenAddDataHubDetail>).detail;
+      setQuery(detail?.initialQuery ?? "");
+      setOpen(true);
+    };
+    window.addEventListener(OPEN_ADD_DATA_HUB_EVENT, handleOpen);
+    return () => window.removeEventListener(OPEN_ADD_DATA_HUB_EVENT, handleOpen);
+  }, [effectivelyDisabled]);
+
+  const sniffed = useMemo(() => sniffDataUrl(query), [query]);
+  // Why the active engine can't open the detected source, or null when it can.
+  const sniffedUnsupportedKey =
+    sniffed && unsupportedDetectedUrlTitleKey(sniffed, renderer, capabilities.deckOverlay);
+
+  // The URL is copied whole, keys and tokens included, as it always was for the
+  // vector and STAC panels: the panel loads the source from it. The copy toast
+  // shows it without its credentials and says they were copied, since they stay
+  // on the clipboard. The manual-copy toast shows it whole, since it's where the
+  // URL is copied from when the clipboard write fails, and says when that puts
+  // credentials on screen.
+  const copyUrlForManualPanel = useCallback(
+    async (url: string) => {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(url);
+          notify.info(
+            t(
+              urlHasCredentials(url)
+                ? "addDataHub.urlCopiedWithCredentialsForPanel"
+                : "addDataHub.urlCopiedForPanel",
+            ),
+            { description: redactUrlCredentials(url), dedupeKey: "add-data-hub-url-copied" },
+          );
+          return;
+        } catch {
+          // Fall through to manual-copy notice below when clipboard write fails.
+        }
+      }
+      notify.warning(
+        t(
+          urlHasCredentials(url)
+            ? "addDataHub.urlManualCopyWithCredentialsForPanel"
+            : "addDataHub.urlManualCopyForPanel",
+        ),
+        { description: url, dedupeKey: "add-data-hub-url-copied" },
+      );
+    },
+    [t],
+  );
+
+  const labelForAlternative = useCallback(
+    (alt: SniffedTargetKind): string => {
+      const entry = DATA_SOURCE_CATALOG.find((item) => item.id === alt);
+      return entry ? t(entry.labelKey) : alt;
+    },
+    [t],
+  );
+
+  const dispatchTarget = useCallback(
+    (target: SniffedTargetKind | string, url?: string) => {
+      if (effectivelyDisabled) return;
+      setOpen(false);
+      // Everything that opens empty: the panels and dialogs the hub opens
+      // itself, and the Add Data dialog forms that take no URL. A detected URL
+      // goes on the clipboard instead, for pasting there. The table is built
+      // per click, not memoized: the toolbar passes new openers on every render.
+      // Its keys are typed, so a misspelled one doesn't compile; `target` stays
+      // a string, as the catalog's ids are.
+      const openers: [SniffedTargetKind | CatalogOnlyTarget, () => void][] = [
+        ["vector", addLayer.vector],
+        ["geoparquet", addLayer.vector],
+        ["stac", addLayer.stac],
+        ["flatgeobuf", addLayer.flatGeobuf],
+        ["lidar", addLayer.lidar],
+        ["splatting", addLayer.splatting],
+        ["3d-tiles", addLayer.threeDTiles],
+        ["netcdf", addLayer.netcdf],
+        ["spaceborne-lidar", addLayer.spaceborneLidar],
+        ["duckdb", addLayer.duckdb],
+        ["gltf-model", onAddGltfModel],
+        ["osm-pbf", onOpenOsmPbfDialog],
+        ["vtpk", onOpenTilePackageDialog],
+        ...FORMS_OPEN_EMPTY.map((kind): [AddDataKind, () => void] => [
+          kind,
+          () => onSelectAddDataKind(kind),
+        ]),
+      ];
+      const openEmpty = new Map<string, () => void>(openers).get(target);
+      if (openEmpty) {
+        if (url) void copyUrlForManualPanel(url);
+        openEmpty();
+        return;
+      }
+      if (target === "cog" || target === "raster") {
+        if (url) {
+          openAddData("raster", { url });
+        } else {
+          addLayer.raster();
+        }
+        return;
+      }
+      if (url) {
+        openAddData(target as AddDataKind, { url });
+      } else {
+        onSelectAddDataKind(target as AddDataKind);
+      }
+    },
+    [
+      effectivelyDisabled,
+      copyUrlForManualPanel,
+      addLayer,
+      onAddGltfModel,
+      onOpenOsmPbfDialog,
+      onOpenTilePackageDialog,
+      onSelectAddDataKind,
+    ],
+  );
+
+  const visibleSections = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    const isUrlInput = sniffed !== null;
+    return DATA_SOURCE_SECTION_ORDER.map((sectionId) => {
+      const items = DATA_SOURCE_CATALOG.filter((entry) => {
+        if (entry.section !== sectionId) return false;
+        if (masHidesDataSource(entry.id)) return false;
+        if (!normalized || isUrlInput) return true;
+        const label = t(entry.labelKey).toLowerCase();
+        return label.includes(normalized) || entry.id.toLowerCase().includes(normalized);
+      });
+      return { sectionId, items };
+    }).filter((section) => section.items.length > 0);
+  }, [query, sniffed, t]);
+
+  if (effectivelyDisabled) return null;
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Database className="h-4 w-4 text-primary" />
+            {t("addDataHub.title")}
+          </DialogTitle>
+          <DialogDescription>
+            {layerCount === 0 ? t("addDataHub.descriptionEmpty") : t("addDataHub.description")}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4">
+          <div className="relative">
+            <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              autoFocus
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229 &&
+                  sniffed &&
+                  !sniffedUnsupportedKey
+                ) {
+                  event.preventDefault();
+                  dispatchTarget(sniffed.kind, sniffed.normalizedUrl);
+                }
+              }}
+              placeholder={t("addDataHub.searchOrPastePlaceholder")}
+              className="h-10 ps-9 pe-3 text-sm"
+              aria-label={t("addDataHub.searchOrPastePlaceholder")}
+            />
+          </div>
+
+          {sniffed && (
+            <div className="rounded-lg border border-primary/40 bg-primary/5 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Sparkles className="h-4 w-4 shrink-0 text-primary" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-sm font-medium">
+                      <span>{t(`addDataHub.reason.${sniffed.reasonKey}`)}</span>
+                      <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-medium text-primary">
+                        {t(`addDataHub.confidence.${sniffed.confidence}`)}
+                      </span>
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-muted-foreground">
+                      {sniffed.normalizedUrl}
+                    </div>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="gap-1.5"
+                  disabled={Boolean(sniffedUnsupportedKey)}
+                  title={sniffedUnsupportedKey ? t(sniffedUnsupportedKey) : undefined}
+                  onClick={() => dispatchTarget(sniffed.kind, sniffed.normalizedUrl)}
+                >
+                  <span>{t("addDataHub.openDetected")}</span>
+                  <ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" />
+                </Button>
+              </div>
+              {sniffed.noticeKey && (
+                // Lined up with the text beside the icon (h-4 plus gap-2).
+                <p className="mt-1 ps-6 text-[11px] text-muted-foreground">
+                  {t(`addDataHub.notice.${sniffed.noticeKey}`)}
+                </p>
+              )}
+              {sniffed.alternatives.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("addDataHub.orOpenAs")}
+                  </span>
+                  {sniffed.alternatives.map((alt) => {
+                    // Whether the engine renders the source this choice opens.
+                    // The main button also refuses some URLs by the reason they
+                    // matched (Google and I3S tiles in the ArcGIS view), which
+                    // belongs to the detected source, not to the other choices.
+                    const supported = supportsAddDataRenderer(
+                      alt,
+                      renderer,
+                      capabilities.deckOverlay,
+                    );
+                    return (
+                      <Button
+                        key={alt}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={!supported}
+                        title={supported ? undefined : t(unsupportedAddDataTitleKey(renderer, alt))}
+                        // `normalizedUrl` may be cut to fit the main target's
+                        // form, so the other forms get the URL as pasted.
+                        onClick={() =>
+                          dispatchTarget(alt, sniffed.pastedUrl ?? sniffed.normalizedUrl)
+                        }
+                      >
+                        {labelForAlternative(alt)}
+                      </Button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          <ScrollArea className="h-80 pe-2">
+            <div className="space-y-4">
+              {visibleSections.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-2 py-10 text-center text-sm text-muted-foreground">
+                  <Globe2 className="h-6 w-6 opacity-50" />
+                  <p>{t("addDataHub.noMatchingSources")}</p>
+                </div>
+              ) : (
+                visibleSections.map(({ sectionId, items }) => (
+                  <div key={sectionId} className="space-y-2">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      {t(DATA_SOURCE_SECTION_LABEL_KEYS[sectionId])}
+                    </h4>
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                      {items.map((entry) => {
+                        const supported = supportsAddDataRenderer(
+                          entry.id,
+                          renderer,
+                          capabilities.deckOverlay,
+                        );
+                        return (
+                          <button
+                            key={entry.id}
+                            type="button"
+                            disabled={!supported}
+                            title={
+                              supported
+                                ? undefined
+                                : t(unsupportedAddDataTitleKey(renderer, entry.id))
+                            }
+                            onClick={() => dispatchTarget(entry.id)}
+                            className="flex items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-2 text-start text-xs font-medium text-card-foreground transition-colors hover:border-primary/50 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <Link2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <span className="truncate">{t(entry.labelKey)}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </ScrollArea>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from geolibre._datasets import inspect_dataset_file, load_vector_file_collection
 from geolibre.cli import (
     convert_dataset,
     diff_projects,
@@ -225,6 +226,48 @@ class TestCliValidate:
         assert any(w.code == "missing_version" for w in report.warnings)
         assert any(w.code == "null_geometry" for w in report.warnings)
         assert main(["validate", str(broken_path)]) == 1
+
+    @pytest.mark.parametrize(
+        "geometry",
+        [
+            {"type": "GeometryCollection"},
+            {"type": "GeometryCollection", "geometries": 5},
+        ],
+        ids=["missing-geometries", "scalar-geometries"],
+    )
+    def test_validate_rejects_geometry_collection_without_geometries_array(
+        self, tmp_path: Path, geometry: dict
+    ) -> None:
+        data = _sample_project()
+        data["layers"] = [data["layers"][0]]
+        data["layers"][0]["geojson"]["features"] = [
+            {"type": "Feature", "geometry": geometry, "properties": {}}
+        ]
+        proj = tmp_path / "invalid-geometry-collection.geolibre.json"
+        proj.write_text(json.dumps(data), encoding="utf-8")
+
+        report = validate_project(proj)
+
+        assert report.passed is False
+        assert any(issue.code == "invalid_geometry" for issue in report.errors)
+
+    def test_validate_accepts_empty_geometry_collection(self, tmp_path: Path) -> None:
+        data = _sample_project()
+        data["layers"] = [data["layers"][0]]
+        data["layers"][0]["geojson"]["features"] = [
+            {
+                "type": "Feature",
+                "geometry": {"type": "GeometryCollection", "geometries": []},
+                "properties": {},
+            }
+        ]
+        proj = tmp_path / "empty-geometry-collection.geolibre.json"
+        proj.write_text(json.dumps(data), encoding="utf-8")
+
+        report = validate_project(proj)
+
+        assert report.passed is True
+        assert report.errors == []
 
 
 class TestCliRun:
@@ -762,6 +805,127 @@ class TestCliConvert:
 
         # Unsupported extension errors cleanly
         assert main(["convert", str(csv_in), str(tmp_path / "out.xyz")]) == 2
+
+    @pytest.mark.parametrize(
+        "invalid_member",
+        [
+            {"type": "Point", "coordinates": [1, 2]},
+            {"type": "FeatureCollection", "features": []},
+        ],
+        ids=["bare-geometry", "nested-feature-collection"],
+    )
+    def test_convert_rejects_non_feature_geojson_collection_members(
+        self, tmp_path: Path, invalid_member: dict
+    ) -> None:
+        geojson_in = tmp_path / "invalid.geojson"
+        geojson_in.write_text(
+            json.dumps({"type": "FeatureCollection", "features": [invalid_member]}),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=(
+                "GeoJSON FeatureCollection 'features' must be a list of GeoJSON Feature objects"
+            ),
+        ):
+            convert_dataset(geojson_in, tmp_path / "out.ndjson")
+
+    @pytest.mark.parametrize("dataset_loader", [load_vector_file_collection, inspect_dataset_file])
+    def test_dataset_loaders_reject_non_feature_geojson_collection_members(
+        self, tmp_path: Path, dataset_loader
+    ) -> None:
+        geojson_in = tmp_path / "invalid.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [{"type": "Point", "coordinates": [1, 2]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=(
+                "GeoJSON FeatureCollection 'features' must be a list of GeoJSON Feature objects"
+            ),
+        ):
+            dataset_loader(geojson_in)
+
+    @pytest.mark.parametrize(
+        "root_kind", ["feature", "collection", "empty-collection", "null-geometry"]
+    )
+    def test_convert_accepts_valid_geojson_feature_inputs(
+        self, tmp_path: Path, root_kind: str
+    ) -> None:
+        feature = {
+            "type": "Feature",
+            "geometry": (
+                None if root_kind == "null-geometry" else {"type": "Point", "coordinates": [1, 2]}
+            ),
+            "properties": {"name": "one"},
+        }
+        expected_features = [] if root_kind == "empty-collection" else [feature]
+        input_object = (
+            feature
+            if root_kind in ("feature", "null-geometry")
+            else {"type": "FeatureCollection", "features": expected_features}
+        )
+        geojson_in = tmp_path / "valid.geojson"
+        geojson_in.write_text(json.dumps(input_object), encoding="utf-8")
+
+        output = tmp_path / "out.geojson"
+        report = convert_dataset(geojson_in, output)
+
+        assert report.feature_count == len(expected_features)
+        assert json.loads(output.read_text(encoding="utf-8"))["features"] == expected_features
+
+    @pytest.mark.parametrize(
+        "invalid_object",
+        [
+            {"type": "Point", "coordinates": [1, 2]},
+            {"type": "FeatureCollection", "features": []},
+        ],
+        ids=["bare-geometry", "feature-collection"],
+    )
+    def test_convert_rejects_non_feature_ndjson_lines(
+        self, tmp_path: Path, invalid_object: dict
+    ) -> None:
+        ndjson_in = tmp_path / "invalid.ndjson"
+        ndjson_in.write_text(json.dumps(invalid_object) + "\n", encoding="utf-8")
+
+        with pytest.raises(
+            ValueError,
+            match="NDJSON lines must each decode to a GeoJSON Feature object",
+        ):
+            convert_dataset(ndjson_in, tmp_path / "out.geojson")
+
+    def test_convert_accepts_feature_ndjson_lines_with_blank_line(self, tmp_path: Path) -> None:
+        features = [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [1, 2]},
+                "properties": {"name": "one"},
+            },
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [3, 4]},
+                "properties": {"name": "two"},
+            },
+        ]
+        ndjson_in = tmp_path / "valid.ndjson"
+        ndjson_in.write_text(
+            json.dumps(features[0]) + "\n\n" + json.dumps(features[1]) + "\n",
+            encoding="utf-8",
+        )
+
+        output = tmp_path / "out.geojson"
+        report = convert_dataset(ndjson_in, output)
+
+        assert report.feature_count == 2
+        assert json.loads(output.read_text(encoding="utf-8"))["features"] == features
 
 
 class TestCliSecurityAndEdgeCases:

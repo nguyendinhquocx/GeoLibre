@@ -153,6 +153,13 @@ together.
   upgrades. A pole projected inside the viewport can still be occluded;
   capture metadata requires an unprojection round trip and records image pixels
   so layout crops can exclude the pole correctly.
+- **`{quadkey}` tile templates** (`apps/geolibre-desktop/src/lib/xyz-url.ts`)
+  keep the placeholder for each engine to fill in. `tests/xyz-quadkey.test.ts`
+  checks MapLibre's part against the installed package's private
+  `src/tile/tile_id.ts`, which the published package ships: it builds a tile
+  URL with `CanonicalTileID.url`, which MapLibre doesn't export. If a bump moves
+  that file, the test fails at its import. Point the import at the new path, and
+  check that the raster source still builds its tile URLs with that method.
 
 - **`GLOBE_CONTROL_TOGGLE_SELECTOR`** (`packages/map/src/globe-control-toggle.ts`)
   mirrors the class names MapLibre's own `GlobeControl` puts on its toggle button
@@ -281,6 +288,21 @@ down once that cache fills. After bumping deck.gl or loaders.gl, run
 `tests/arcgis-i3s-tiles.test.ts`: its real-`Tileset3D` case fails if the field
 is renamed or no longer starts at 32 MB. If upstream starts honouring the
 option, the helper can go.
+
+### `@loaders.gl/i3s` — token sent unencoded
+
+The I3S loader appends `?token=` and the token as they are to the requests it
+builds (node pages, a legacy layer's root node, textures), while `Tileset3D`
+encodes the token it adds to the rest, so a token with a `+`, `&`, `#` or `%`
+reached the server changed. `i3sResourceFetch`
+(`packages/plugins/src/plugins/arcgis-i3s-tiles.ts`) encodes it where the loader
+appends it, at the URL's end only, since `Tileset3D`'s encoded token can start
+with the raw one. After bumping deck.gl or loaders.gl, run
+`tests/arcgis-i3s-tiles.test.ts`: its scene drift guards have the real loader
+request node pages, a legacy layer's root node and a tile's texture, and fail
+if it puts the token anywhere else on those requests or stops appending it. If
+upstream starts encoding the token, the rewrite has nothing left to change and
+can go.
 
 ### `@deck.gl/geo-layers` — I3S mesh layer replaced
 
@@ -1502,8 +1524,9 @@ not a count of untested code.
 
 `npm run lint` runs two sequential passes, each with its own warning ratchet
 in the root `package.json`: `lint:syntax` allows 79 ESLint warnings and
-`lint:typed` allows 35 floating-promise warnings. Their combined budget remains
-114; fixing one kind cannot make room for a new warning of the other kind.
+`lint:typed` allows no floating-promise warnings, so a new one fails lint.
+The budgets are kept apart; fixing one kind cannot make room for a new
+warning of the other kind.
 The warnings come from `react-hooks/exhaustive-deps`,
 `@typescript-eslint/no-explicit-any`, the type-aware
 `typescript/no-floating-promises` (desktop app, package and worker `src/`
@@ -1518,8 +1541,9 @@ The semantic pass uses pinned Oxlint and `oxlint-tsgolint` versions through
 `scripts/lint-typed.mjs` and `.oxlintrc.json`. It does not load every workspace's
 TypeScript program into ESLint's process. Native compiler/configuration errors
 fail the command. Source roots deliberately exclude vendored Tauri projects;
-the MCP App is outside the existing typed-rule scope. Full type checking still
-runs separately in CI.
+the MCP App is outside the existing typed-rule scope, while CI type-checks it
+with `npx tsc -p apps/geolibre-mcp-app --noEmit` in the lint job and builds it
+with `npm run build:mcp-app` in the Build and test job.
 
 A local comparison on 2026-11-24 used the original ESLint configuration and
 the new complete command sequentially on the same source snapshot (Linux,

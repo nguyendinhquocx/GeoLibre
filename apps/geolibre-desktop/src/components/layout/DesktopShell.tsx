@@ -17,7 +17,6 @@ import { MountWhenOpened } from "./MountWhenOpened";
 import { RightDockPortals } from "./RightDockPortals";
 import { CommentMapOverlay } from "../comments/CommentMapOverlay";
 import { useCommentTool } from "../comments/useCommentTool";
-import { AddCommentDialog } from "../comments/AddCommentDialog";
 import { getIsMobileViewport } from "../../hooks/useIsMobileViewport";
 import { useApplyTouchUiAttribute, useTouchUi } from "../../hooks/useTouchUi";
 import { useDesktopSettingsStore } from "../../hooks/useDesktopSettings";
@@ -103,17 +102,12 @@ import { StylePanel } from "../panels/StylePanel";
 import { SharedSidebar } from "../panels/SharedSidebar";
 import { Layers, SlidersHorizontal } from "lucide-react";
 import { StoryMapComposeBar } from "../storymap/StoryMapComposeBar";
-import { StoryMapPanel } from "../storymap/StoryMapPanel";
-import { StoryMapPresenter } from "../storymap/StoryMapPresenter";
-import { CredentialStorageWarning } from "./CredentialStorageWarning";
-import { DiagnosticsDialog } from "./DiagnosticsDialog";
-import { FileDropOverlay } from "./FileDropOverlay";
-import { CreationTemplateDialog } from "./CreationTemplateDialog";
-import { FileNamePromptDialog } from "./FileNamePromptDialog";
-import { ProjectPluginTrustDialog } from "./ProjectPluginTrustDialog";
-import { RegistryPluginTrustDialog } from "./RegistryPluginTrustDialog";
-import { ProjectHistoryDialog } from "./ProjectHistoryDialog";
-import { ProjectRecoveryDialog } from "./ProjectRecoveryDialog";
+import { EmptyCanvasLauncher } from "./EmptyCanvasLauncher";
+import { FloatingActionDock } from "./FloatingActionDock";
+import { DesktopShellDialogs } from "./desktop-shell/DesktopShellDialogs";
+import { serviceUrlParameter } from "../../lib/data-url";
+import { chromeToggle } from "../../lib/layout-params";
+import { projectUrlFromLocation } from "../../lib/project-url";
 import { BottomPanels } from "./BottomPanels";
 import { MobileBottomNav } from "./mobile/MobileBottomNav";
 import { MobileMapOverlays } from "./mobile/MobileMapOverlays";
@@ -125,7 +119,6 @@ import type { LayoutOptions } from "../../hooks/useLayoutOptions";
 import type { ThemeMode } from "../../hooks/useThemeMode";
 import type { ProjectUrlLoadState } from "../../hooks/useProjectUrlLoader";
 import { markLayerAsProcessingOutput } from "../../lib/processing-output";
-import { DesktopShellProcessingDialogs } from "./DesktopShellProcessingDialogs";
 import {
   ModelBuilderPanel,
   NotebookPanel,
@@ -166,6 +159,9 @@ import { useTileProtocols } from "../../hooks/desktop-shell/useTileProtocols";
 import { useTranslatedPluginLabels } from "../../hooks/desktop-shell/useTranslatedPluginLabels";
 import { useViewerPluginGuard } from "../../hooks/desktop-shell/useViewerPluginGuard";
 import { useReactiveDataflow } from "../../hooks/desktop-shell/useReactiveDataflow";
+import { useStreamingLayers } from "../../hooks/desktop-shell/useStreamingLayers";
+import { useWarehousePushdown } from "../../hooks/desktop-shell/useWarehousePushdown";
+import { StreamingStatusOverlay } from "./StreamingStatusOverlay";
 
 interface DesktopShellProps {
   layoutOptions: LayoutOptions;
@@ -174,6 +170,7 @@ interface DesktopShellProps {
   startupProjectSettled?: boolean;
   mapAppAPI: ReturnType<typeof createAppAPI> | null;
   themeMode: ThemeMode;
+  onSetThemeMode?: (mode: ThemeMode) => void;
   onToggleThemeMode: () => void;
   onMapReady?: (app: ReturnType<typeof createAppAPI>) => void;
 }
@@ -185,6 +182,7 @@ export function DesktopShell({
   startupProjectSettled,
   mapAppAPI,
   themeMode,
+  onSetThemeMode,
   onToggleThemeMode,
   onMapReady,
 }: DesktopShellProps) {
@@ -199,6 +197,7 @@ export function DesktopShell({
 
   useDataUrlFit(dataUrlLoadState, mapControllerRef);
   useReactiveDataflow(mapControllerRef);
+  useStreamingLayers();
 
   const projectHistory = useProjectHistory(mapControllerRef);
   const [projectHistoryOpen, setProjectHistoryOpen] = useState(false);
@@ -335,6 +334,7 @@ export function DesktopShell({
   useEffect(() => bindNetcdfProfileSamplesToProject(useAppStore), []);
   useRasterViewportStretch(mapControllerRef, mapReadyGeneration);
   useTerrainRestore(mapControllerRef, mapReadyGeneration, projectGeneration);
+  useWarehousePushdown(mapControllerRef, mapReadyGeneration);
   useScriptControlRestore(mapControllerRef, mapReadyGeneration, projectGeneration);
   useProjectInteractionRestore(mapControllerRef, mapReadyGeneration, projectGeneration);
   const { touchUi, mobileShell } = useTouchUi({
@@ -754,7 +754,10 @@ export function DesktopShell({
                       </MountWhenOpened>
                       <MountWhenOpened isOpen={(ui) => ui.segmentEverythingOpen}>
                         <Suspense fallback={null}>
-                          <SegmentEverythingPanel mapControllerRef={mapControllerRef} />
+                          <SegmentEverythingPanel
+                            mapControllerRef={mapControllerRef}
+                            mapReadyGeneration={mapReadyGeneration}
+                          />
                         </Suspense>
                       </MountWhenOpened>
                     </>
@@ -762,6 +765,7 @@ export function DesktopShell({
                   {/* Renderer-neutral: these use the store or `MapEngine`, so they
                   stay available on every renderer. */}
                   <MapModeBanner mapControllerRef={mapControllerRef} />
+                  <StreamingStatusOverlay />
                   <PixelTimeSeriesControl
                     mapControllerRef={mapControllerRef}
                     mapReadyGeneration={mapReadyGeneration}
@@ -849,6 +853,70 @@ export function DesktopShell({
                     mapControllerRef={mapControllerRef}
                     mapReadyGeneration={mapReadyGeneration}
                   />
+                  <SilentErrorBoundary label="Empty canvas launcher">
+                    <EmptyCanvasLauncher
+                      mapControllerRef={mapControllerRef}
+                      themeMode={themeMode}
+                      addDataReady={
+                        !rendererCapabilities(primaryRenderer).deferredEngineReady ||
+                        mapControllerRef.current?.kind === primaryRenderer
+                      }
+                      onSetThemeMode={(mode) => {
+                        if (onSetThemeMode) {
+                          onSetThemeMode(mode);
+                        } else if (mode !== themeMode) {
+                          onToggleThemeMode();
+                        }
+                      }}
+                      hidden={
+                        mobileShell ||
+                        layoutOptions.viewer ||
+                        layoutOptions.panelsHidden ||
+                        !layoutOptions.toolbarVisible ||
+                        storymapPresenting ||
+                        startupProjectSettled === false ||
+                        (projectUrlLoadState !== undefined &&
+                          projectUrlLoadState.status !== "idle") ||
+                        (dataUrlLoadState !== undefined && dataUrlLoadState.status !== "idle") ||
+                        (typeof window !== "undefined" &&
+                          (Boolean(projectUrlFromLocation()) ||
+                            Boolean(serviceUrlParameter(window.location.search))))
+                      }
+                    />
+                  </SilentErrorBoundary>
+                  <SilentErrorBoundary label="Floating action dock">
+                    <FloatingActionDock
+                      mapControllerRef={mapControllerRef}
+                      themeMode={themeMode}
+                      addDataReady={
+                        !rendererCapabilities(primaryRenderer).deferredEngineReady ||
+                        mapControllerRef.current?.kind === primaryRenderer
+                      }
+                      stylePanelFixedByUrl={
+                        layoutOptions.panelsHidden ||
+                        (typeof window !== "undefined" &&
+                          chromeToggle(
+                            new URLSearchParams(window.location.search),
+                            "stylePanel",
+                          ) !== undefined)
+                      }
+                      stylePanelEffectiveVisible={layoutOptions.stylePanelVisible}
+                      onSetThemeMode={(mode) => {
+                        if (onSetThemeMode) {
+                          onSetThemeMode(mode);
+                        } else if (mode !== themeMode) {
+                          onToggleThemeMode();
+                        }
+                      }}
+                      hidden={
+                        mobileShell ||
+                        layoutOptions.viewer ||
+                        layoutOptions.panelsHidden ||
+                        !layoutOptions.toolbarVisible ||
+                        storymapPresenting
+                      }
+                    />
+                  </SilentErrorBoundary>
                   <BoundsRestrictionIndicator />
                   <OffscreenFeatureArrows
                     mapControllerRef={mapControllerRef}
@@ -1113,67 +1181,25 @@ export function DesktopShell({
           />
         </SectionErrorBoundary>
       ) : null}
-      <DiagnosticsDialog
-        diagnostics={diagnostics}
-        open={diagnosticsOpen}
-        onOpenChange={setDiagnosticsOpen}
-      />
-      <ProjectHistoryDialog
-        open={projectHistoryOpen}
-        onOpenChange={(open) => {
-          setProjectHistoryOpen(open);
-          if (!open) projectHistory.clearRestoreError();
-        }}
-        autosavePaused={projectHistory.autosavePaused}
-        snapshots={projectHistory.snapshots}
-        restoreError={projectHistory.restoreError}
-        onRestore={projectHistory.restore}
-        onRestoreLayer={projectHistory.restoreLayer}
-        getCurrentProjectContent={projectHistory.currentProjectContent}
-      />
-      <ProjectRecoveryDialog
-        snapshot={projectHistory.recoverySnapshot}
-        restoreError={projectHistory.restoreError}
-        onRestore={projectHistory.restore}
-        onDiscard={() => {
-          projectHistory.clearRestoreError();
-          projectHistory.discardRecovery();
-        }}
-        onDismiss={() => {
-          projectHistory.clearRestoreError();
-          projectHistory.dismissRecovery();
-        }}
-      />
-      {/* Mounted in the always-rendered shell (not the toolbar) so the bookmark
-          export name prompt works even when the toolbar is hidden (`?maponly`). */}
-      <FileNamePromptDialog />
-      <CreationTemplateDialog />
-      {/* Trust prompt for plugin URLs carried by an opened project (#1062);
-          inert unless the project references an untrusted plugin URL. */}
-      <ProjectPluginTrustDialog trust={projectPluginTrust} />
-      {/* Trust prompt for a `?plugin=<registry id>` link to a plugin that is
-          not installed yet; inert otherwise. */}
-      <RegistryPluginTrustDialog link={registryPluginLink} />
-      <DesktopShellProcessingDialogs mapControllerRef={mapControllerRef} />
-      <StoryMapPanel mapControllerRef={mapControllerRef} />
-      <StoryMapPresenter
-        mapControllerRef={mapControllerRef}
-        mapReadyGeneration={mapReadyGeneration}
-      />
       <div
         ref={verticalResizeGuideRef}
         className="pointer-events-none fixed bottom-7 top-11 z-50 hidden w-px bg-primary shadow-[0_0_0_1px_hsl(var(--primary)/0.25)]"
       />
-      {isDraggingFiles ? <FileDropOverlay /> : null}
-      <CredentialStorageWarning />
-      {commentTool.pendingComment && (
-        <AddCommentDialog
-          pendingComment={commentTool.pendingComment}
-          onSubmit={commentTool.submitComment}
-          onCancel={commentTool.cancelPendingComment}
-          sessionName={collaborationSessionName}
-        />
-      )}
+      <DesktopShellDialogs
+        mapControllerRef={mapControllerRef}
+        mapReadyGeneration={mapReadyGeneration}
+        diagnostics={diagnostics}
+        diagnosticsOpen={diagnosticsOpen}
+        setDiagnosticsOpen={setDiagnosticsOpen}
+        projectHistory={projectHistory}
+        projectHistoryOpen={projectHistoryOpen}
+        setProjectHistoryOpen={setProjectHistoryOpen}
+        projectPluginTrust={projectPluginTrust}
+        registryPluginLink={registryPluginLink}
+        isDraggingFiles={isDraggingFiles}
+        commentTool={commentTool}
+        collaborationSessionName={collaborationSessionName}
+      />
     </div>
   );
 }

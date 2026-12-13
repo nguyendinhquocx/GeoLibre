@@ -63,6 +63,7 @@ from .network import PreviewSessions
 from .workspace import (
     DATASET_SUFFIXES,
     EXPORT_SUFFIXES,
+    IMAGE_SUFFIXES,
     PROJECT_SUFFIXES,
     RENDER_SUFFIXES,
     Workspace,
@@ -2778,13 +2779,7 @@ def build_server(workspace: Workspace) -> MCPServer:
         Returns:
             Structured diff report matching ``geolibre diff --json``.
         """
-        if (
-            isinstance(tolerance, bool)
-            or not isinstance(tolerance, (int, float))
-            or not math.isfinite(tolerance)
-            or not (0.0 <= float(tolerance) <= 1.0)
-        ):
-            raise ValueError("tolerance must be a finite number between 0 and 1.")
+        tolerance = _cli_diff.validate_tolerance(tolerance)
         before_file = workspace.resolve(before_path, must_exist=True)
         after_file = workspace.resolve(after_path, must_exist=True)
         _require_project(before_file, authoring.load_project(before_file))
@@ -2796,12 +2791,22 @@ def build_server(workspace: Workspace) -> MCPServer:
         img_after = (
             workspace.resolve(image_after, must_exist=True) if image_after is not None else None
         )
+        for img in (img_before, img_after):
+            if img is None:
+                continue
+            if img.suffix.lower() not in IMAGE_SUFFIXES:
+                raise ValueError(f"Expected a .png image path, got: {img.name}")
+            if img.stat().st_size > _cli_diff.MAX_PNG_BYTES:
+                raise ValueError(
+                    f"PNG image exceeds the {_cli_diff.MAX_PNG_BYTES // (1024 * 1024)} MiB "
+                    f"size limit: {img.name}"
+                )
         report = _cli_diff.diff_projects(
             before_file,
             after_file,
             image_before=img_before,
             image_after=img_after,
-            tolerance=float(tolerance),
+            tolerance=tolerance,
         )
         return report.to_dict()
 

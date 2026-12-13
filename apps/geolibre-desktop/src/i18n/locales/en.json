@@ -757,6 +757,10 @@
     "add": "Add",
     "ok": "OK",
     "done": "Done",
+    "copy": "Copy",
+    "copied": "Copied",
+    "clear": "Clear",
+    "optional": "Optional",
     "openWebApp": "Open the GeoLibre web app"
   },
   "addData": {
@@ -875,6 +879,14 @@
       "iceberg": {
         "label": "Add Apache Iceberg layer",
         "description": "Read an Iceberg table (v3 or above) and add a subset of its features."
+      },
+      "warehouse": {
+        "label": "Add cloud warehouse layer",
+        "description": "Push viewport spatial queries and H3 or A5 binning down to BigQuery, Snowflake, Databricks, MotherDuck, or ClickHouse."
+      },
+      "streaming": {
+        "label": "Add live streaming layer",
+        "description": "Subscribe to a real-time WebSocket, SSE, MQTT, or OGC SensorThings feed with moving trails and geofence alerts."
       },
       "deckglViz": {
         "label": "Add Deck.gl layer",
@@ -1011,6 +1023,9 @@
       "defaultName": "XYZ layer",
       "sampleLabel": "USGS imagery",
       "errorUrl": "Enter an XYZ tile URL template or a raster TileJSON URL.",
+      "errorTemplatePlaceholders": "Enter an XYZ tile URL template with {z}, {x}, and {y} or {-y} placeholders, or {quadkey}.",
+      "errorTileJsonTileUrl": "TileJSON tile URLs must use HTTP(S) and contain {z}, {x}, and {y} or {-y}, or {quadkey}.",
+      "errorQuadkeyOnce": "A tile template can use {quadkey} only once.",
       "urlLabel": "XYZ template or TileJSON URL",
       "urlPlaceholder": "https://example.com/tilejson.json or https://example.com/{z}/{x}/{y}.png",
       "shortUrlPlaceholder": "https://go.example.com/layer",
@@ -1686,6 +1701,80 @@
       "errorConnect": "Could not read the Iceberg source.",
       "errorInspect": "Could not inspect the Iceberg table.",
       "errorConnectFirst": "Connect and select an Iceberg table first."
+    },
+    "warehouse": {
+      "defaultName": "Cloud warehouse layer",
+      "dialect": "Warehouse dialect",
+      "mode": "Query mode",
+      "modeOption": {
+        "features": "Viewport features",
+        "h3": "H3 hexagonal bins",
+        "a5": "A5 pentagonal bins"
+      },
+      "endpointUrl": "SQL gateway endpoint URL",
+      "endpointHint": "HTTP(S) endpoint accepting POST JSON { sql, dialect, bbox, limit } and returning JSON rows or GeoJSON.",
+      "table": "Table or view",
+      "geometryColumn": "Geometry column",
+      "longitudeColumn": "Longitude column",
+      "latitudeColumn": "Latitude column",
+      "aggregation": "Aggregation",
+      "metricColumn": "Metric column",
+      "metricColumnPlaceholder": "Optional for COUNT",
+      "database": "Database",
+      "schema": "Schema",
+      "warehouseName": "Compute warehouse",
+      "rowLimit": "Row limit",
+      "authToken": "Bearer token (session only)",
+      "authTokenPlaceholder": "Kept in memory, never saved to project",
+      "autoViewportRefresh": "Re-query automatically when the map viewport changes",
+      "sqlPreview": "Compiled {{dialect}} SQL preview",
+      "sqlPreviewPlaceholder": "Enter a table and geometry column to preview the compiled spatial pushdown SQL.",
+      "errorTable": "Enter a warehouse table or view name.",
+      "errorGeometryColumn": "Enter the geometry or longitude column name.",
+      "errorEndpoint": "Enter a valid https:// SQL gateway endpoint URL (or http://localhost / http://127.0.0.1 for local development).",
+      "errorInsecureTokenEndpoint": "Bearer tokens require an https:// endpoint URL (or localhost/127.0.0.1 for local development).",
+      "errorNoMapBounds": "Wait for the map viewport to finish loading before running a spatial pushdown query.",
+      "errorTimeout": "Warehouse query timed out or was cancelled.",
+      "refreshFailed": "Warehouse refresh failed for {{name}}"
+    },
+    "streaming": {
+      "defaultName": "Live stream",
+      "protocol": "Protocol",
+      "protocolOption": {
+        "websocket": "WebSocket",
+        "sse": "Server-Sent Events (SSE)",
+        "mqtt": "MQTT over WebSocket",
+        "sensorthings": "OGC SensorThings API"
+      },
+      "endpointUrl": "Stream endpoint URL",
+      "mqttTopic": "MQTT topic filter",
+      "sensorThingsFilter": "Datastream path or query (optional)",
+      "entityIdField": "Entity ID field",
+      "timestampField": "Timestamp field",
+      "trailMaxPoints": "Trail length",
+      "maxEntities": "Max entities",
+      "temporalWindowSeconds": "Time window (s)",
+      "pollIntervalSeconds": "Poll interval (s)",
+      "geofencesHeading": "Geofence alerts (optional)",
+      "useMapCenter": "Use map center",
+      "fenceName": "Zone name",
+      "fenceLon": "Longitude",
+      "fenceLat": "Latitude",
+      "fenceRadius": "Radius (m)",
+      "fenceRadiusPlaceholder": "m",
+      "fenceCircleSummary": "{{name}} ({{lon}}, {{lat}} · {{radius}} m)",
+      "addFence": "Add geofence",
+      "defaultFenceName": "Zone {{index}}",
+      "invalidGeofence": "Enter a valid longitude, latitude, and positive radius in meters for the geofence.",
+      "error": {
+        "emptyUrl": "Enter a streaming endpoint URL.",
+        "invalidUrl": "Enter a valid endpoint URL.",
+        "wsSchemeRequired": "WebSocket and MQTT streams require a ws:// or wss:// URL.",
+        "httpSchemeRequired": "SSE and SensorThings streams require an http:// or https:// URL.",
+        "unsupportedProtocol": "Unsupported streaming protocol.",
+        "mqttTopicRequired": "MQTT streams require a topic filter (for example, fleet/#).",
+        "sensorThingsRelativeTopic": "SensorThings path or query filter must be relative, not an absolute URL."
+      }
     },
     "video": {
       "defaultName": "Video layer",
@@ -3649,6 +3738,26 @@
       "startup": "Startup",
       "geoEditor": "GeoEditor"
     },
+    "opfsCache": {
+      "title": "Browser workspace cache (OPFS)",
+      "description": "Persist large datasets, tiles, DuckDB databases, and intermediate outputs in the browser Origin Private File System to keep memory usage low.",
+      "refresh": "Refresh cache usage",
+      "clearAll": "Clear cache",
+      "clearBucket": "Clear",
+      "loading": "Checking browser storage…",
+      "unsupported": "Origin Private File System (OPFS) storage is not available in this environment.",
+      "browserStorage": "Origin storage: {{used}} of {{quota}}",
+      "itemsCount_one": "{{count}} item",
+      "itemsCount_other": "{{count}} items",
+      "clearedToast_one": "Cleared {{count}} cached item.",
+      "clearedToast_other": "Cleared {{count}} cached items.",
+      "bucket": {
+        "datasets": "Datasets",
+        "tiles": "Tiles",
+        "duckdb": "DuckDB",
+        "processing": "Processing"
+      }
+    },
     "cloudStorage": {
       "title": "S3 connections",
       "description": "Read private Amazon S3 and S3-compatible buckets (MinIO, Cloudflare R2, Wasabi). Each connection signs requests for the buckets it lists; add s3:// or bucket URLs in Add data, the SQL workspace, or the S3 browser. Credentials stay on this device and are never saved in projects.",
@@ -3922,6 +4031,8 @@
       "showCommentsPanel": "Show Comments panel",
       "compactLayerList": "Compact Layers panel (show layer controls only on the selected layer)",
       "bottomPanelsUnderMap": "Keep bottom panels under the map",
+      "showFloatingActionDock": "Show floating map action dock",
+      "showEmptyCanvasLauncher": "Show empty-canvas quick-start launcher",
       "showAttributePanel": "Show Attribute panel",
       "touchUi": "Touch interface",
       "touchUiDescription": "Use larger touch targets and the mobile bottom-sheet layout on phones and tablets.",
@@ -4701,6 +4812,8 @@
       "postgres": "PostgreSQL layer",
       "mssql": "SQL Server layer",
       "iceberg": "Apache Iceberg layer",
+      "warehouse": "Cloud warehouse layer",
+      "streaming": "Live streaming layer",
       "wcs": "WCS layer",
       "ogcCoverages": "OGC API - Coverages"
     },
@@ -6116,6 +6229,7 @@
       "bboxCleared": "Bounding box cleared.",
       "noSelection": "No items selected. Check items first.",
       "addingLayers": "Adding {{count}} COG layer(s)…",
+      "engineFailed": "Failed to switch the rendering engine: {{message}}",
       "addFailed": "Failed to add {{id}}: {{message}}",
       "layersAdded": "Added {{count}} COG layer(s).",
       "startingDownloads": "Starting {{count}} download(s)…",
@@ -6840,6 +6954,11 @@
     "selectorMatches_one": "{{count}} of {{total}} feature",
     "selectorMatches_other": "{{count}} of {{total}} features",
     "selectorClear": "Clear",
+    "filterByExtent": "Map extent",
+    "filterByExtentTitle": "Filter all dashboard widgets by the current map viewport extent",
+    "syncToMap": "Sync map",
+    "syncToMapTitle": "Highlight brushed and selected dashboard features on the map",
+    "clearBrushes": "Clear filters",
     "moveBack": "Move back",
     "moveForward": "Move forward",
     "editWidget": "Edit widget",
@@ -10201,6 +10320,55 @@
       "chooseImage": "Choose an image (GeoTIFF) to segment.",
       "downloadModel": "Could not download the model. Check your connection and try again.",
       "failed": "Segmentation failed."
+    },
+    "mode": {
+      "interactive": "Interactive map (SAM)",
+      "geotiff": "Auto-segment GeoTIFF"
+    },
+    "interactive": {
+      "providerHint": "Browser ONNX inference backend used for interactive viewport segmentation",
+      "description": "Capture the current map view once, then click foreground or background points (or drag a box) to extract vector polygons in real time with no server.",
+      "captureViewport": "Capture map view for SAM",
+      "recaptureViewport": "Re-capture current map view",
+      "encodedReady": "Map view encoded. Click on the map or draw a box to segment features.",
+      "promptMode": "Prompt tool",
+      "foreground": "+ Include",
+      "background": "- Exclude",
+      "box": "Draw box",
+      "promptSummary": "{{points}} point(s), {{box}} box",
+      "previewSummary": "{{count}} polygon(s) extracted ({{score}}% confidence)",
+      "addMaskLayer": "Add mask as vector layer",
+      "layerName": "SAM mask",
+      "noMap": "No active map view is ready to capture.",
+      "noBounds": "Could not read the current map bounds.",
+      "requiresWebMercator": "Interactive viewport segmentation requires a flat Web Mercator (EPSG:3857) map view.",
+      "requiresTopDown": "Reset map rotation and tilt (north-up, top-down) before capturing the viewport for SAM.",
+      "outsideViewport": "Click inside the captured map area or re-capture the current view."
+    }
+  },
+  "streaming": {
+    "status": {
+      "idle": "Idle",
+      "connecting": "Connecting…",
+      "connected": "Live",
+      "paused": "Paused",
+      "error": "Connection error",
+      "closed": "Closed"
+    },
+    "overlay": {
+      "ariaLabel": "Live streaming layers status",
+      "summary": "{{count}} live stream(s) · {{rate}}/s",
+      "pause": "Pause stream",
+      "resume": "Resume stream",
+      "clearTrails": "Clear trails",
+      "metrics": "{{entities}} entities · {{rate}}/s",
+      "alertsHeading": "Geofence alerts",
+      "enteredShort": "entered {{fence}}",
+      "exitedShort": "exited {{fence}}"
+    },
+    "alert": {
+      "entered": "{{entity}} entered geofence {{fence}}",
+      "exited": "{{entity}} exited geofence {{fence}}"
     }
   },
   "obia": {
@@ -10862,7 +11030,10 @@
     "graduatedHistogram": {
       "ariaLabel": "Attribute value distribution histogram",
       "sampleCount": "n = {{count}}",
-      "binSummary": "{{min}} to {{max}}: {{count}}"
+      "binSummary": "{{min}} to {{max}}: {{count}}",
+      "draggingBreak": "Break: {{value}}",
+      "breakHandleAria": "Class break {{index}} at {{value}}",
+      "breakHandleTooltip": "Drag or press arrow keys to adjust break ({{value}})"
     },
     "i3sBuilding": {
       "heading": "Building",
@@ -13995,5 +14166,111 @@
       "arcgisProjection": "Projection of the ArcGIS map",
       "layoutCrs": "Coordinate system shown on the layout"
     }
+  },
+  "addDataHub": {
+    "menuEntry": "Quick add or paste URL…",
+    "title": "Add data or paste any URL",
+    "description": "Paste a geospatial URL to detect its format automatically, or search across all supported data sources.",
+    "descriptionEmpty": "Drop a local file on the map, paste any geospatial URL, or pick a data source below.",
+    "searchOrPastePlaceholder": "Paste a COG, PMTiles, WMS, ArcGIS, STAC, or WebSocket URL, or search sources…",
+    "openDetected": "Open source",
+    "orOpenAs": "Or open as:",
+    "urlCopiedForPanel": "URL copied to clipboard for the panel or dialog that opened.",
+    "urlCopiedWithCredentialsForPanel": "URL copied to clipboard for the panel or dialog that opened, with its credentials, which are hidden here and stay on the clipboard until you copy something else.",
+    "urlManualCopyForPanel": "Paste this URL into the panel or dialog that opened:",
+    "urlManualCopyWithCredentialsForPanel": "This URL includes its credentials, so anyone who can see your screen can read them. Paste it into the panel or dialog that opened:",
+    "noMatchingSources": "No matching data sources found.",
+    "notice": {
+      "arcgisToken": "The token in this URL isn't carried over. Enter it under Authentication in the Add ArcGIS layer dialog.",
+      "netcdfClassic": "The Add NetCDF / HDF dialog reads NetCDF-4 files from a URL, but not classic NetCDF-3 ones. For a classic file, download it and choose Local file (NetCDF / HDF5)."
+    },
+    "confidence": {
+      "high": "Auto-detected",
+      "medium": "Suggested"
+    },
+    "reason": {
+      "pmtiles": "PMTiles archive",
+      "zarr": "Zarr cloud array",
+      "cog": "Cloud Optimized GeoTIFF / Raster",
+      "wms": "OGC WMS service",
+      "wmts": "OGC WMTS tile service",
+      "wfs": "OGC WFS vector service",
+      "wcs": "OGC WCS coverage service",
+      "csw": "OGC CSW catalog",
+      "arcgis": "ArcGIS REST service",
+      "ogcFeatures": "OGC API Features",
+      "ogcCoverages": "OGC API Coverages",
+      "ogcVectorTiles": "OGC API Vector Tiles",
+      "xyz": "XYZ / Slippy tile template",
+      "kml": "KML / KMZ overlay",
+      "czml": "CZML scene",
+      "georss": "GeoRSS / Atom feed",
+      "stac": "STAC catalog / collection",
+      "streamingWs": "Live WebSocket stream",
+      "streamingSse": "Live Server-Sent Events stream",
+      "streamingMqtt": "Live MQTT over WebSocket stream",
+      "streamingSensorThings": "OGC SensorThings live feed",
+      "vectorFile": "Vector dataset",
+      "delimitedText": "CSV / TSV table",
+      "gpx": "GPX track",
+      "video": "Georeferenced video",
+      "pointCloud": "Point cloud (LAS / LAZ / COPC / EPT)",
+      "threeDTiles": "3D Tiles tileset",
+      "googlePhotorealistic": "Google Photorealistic 3D Tiles",
+      "i3s": "ArcGIS I3S scene layer",
+      "gaussianSplats": "Gaussian splat scene",
+      "gltfModel": "glTF 3D model",
+      "netcdf": "NetCDF dataset",
+      "osmPbf": "OpenStreetMap PBF extract",
+      "tilePackage": "ArcGIS tile package (VTPK / TPKX)",
+      "cityjson": "CityJSON city model"
+    }
+  },
+  "mapRecipes": {
+    "title": "Map recipes",
+    "subtitle": "Coordinated basemap, theme, accent, and terrain presets",
+    "buttonLabel": "Map recipes",
+    "applied": "Applied {{name}} map recipe",
+    "items": {
+      "editorial-print": {
+        "label": "Editorial print",
+        "description": "Crisp light Positron canvas with cobalt accents for publication maps."
+      },
+      "dark-neon-analytics": {
+        "label": "Dark neon analytics",
+        "description": "Deep dark basemap with violet accents for high-contrast overlays."
+      },
+      "alpine-relief": {
+        "label": "Alpine relief",
+        "description": "3D terrain exaggeration, emerald accents, and tilted mountain view."
+      },
+      "minimalist-swiss": {
+        "label": "Minimalist Swiss",
+        "description": "Bright neutral cartography paired with crisp rose highlights."
+      },
+      "oceanic-slate": {
+        "label": "Oceanic slate",
+        "description": "Muted fiord tones and amber accents for maritime and night telemetry."
+      }
+    }
+  },
+  "floatingDock": {
+    "ariaLabel": "Quick map actions",
+    "addData": "Add data",
+    "addDataTitle": "Add data or paste URL",
+    "styleTitle": "Toggle Style panel",
+    "measureTitle": "Toggle Measure tool",
+    "assistantTitle": "Toggle AI Assistant",
+    "commandPaletteTitle": "Open Command Palette"
+  },
+  "emptyCanvasLauncher": {
+    "title": "Start mapping in seconds",
+    "subtitle": "Drop a file onto the map, paste any geospatial URL, or launch a workflow below.",
+    "urlPlaceholder": "Paste a PMTiles, COG, WMS, ArcGIS, STAC, or live stream URL…",
+    "openHub": "Add",
+    "browseSources": "Browse sources",
+    "askAi": "Ask AI",
+    "exploreGallery": "Explore gallery",
+    "dontShowAgain": "Don't show again"
   }
 }
