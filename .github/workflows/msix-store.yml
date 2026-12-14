@@ -29,10 +29,6 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Rust target
-        if: matrix.target != ''
-        run: rustup target add ${{ matrix.target }}
-
       - name: Install frontend dependencies
         run: npm ci
 
@@ -42,21 +38,18 @@ jobs:
           VITE_GEE_OAUTH_CLIENT_ID: ${{ secrets.VITE_GEE_OAUTH_CLIENT_ID }}
           # Strip the in-app "Check for updates" flow from this Store-only build
           # so the package updates solely through the Store (Microsoft policy
-          # 10.2.5). Set only here -- the release.yml installers keep the updater.
+          # 10.2.5). Set only here — the release.yml installers keep the updater.
           GEOLIBRE_STORE_BUILD: "1"
-        run: npm run tauri:build -- ${{ matrix.args }}
+        run: npm run tauri:build -- --no-sign
 
       - name: Build MSIX package
         id: build_msix
         shell: pwsh
-        env:
-          WIN_ARCH: ${{ matrix.arch }}
-          WIN_TARGET: ${{ matrix.target }}
-        run: ./packaging/msix/build-msix.ps1 -Architecture $env:WIN_ARCH -Target $env:WIN_TARGET
+        run: ./packaging/msix/build-msix.ps1
 
       - name: Upload MSIX artifact
         uses: actions/upload-artifact@v7
         with:
-          name: geolibre-store-msix-${{ matrix.arch }}
+          name: geolibre-store-msix
           path: ${{ steps.build_msix.outputs.msix_path }}
           if-no-files-found: error

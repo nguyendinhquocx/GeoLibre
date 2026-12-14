@@ -26,21 +26,8 @@ jobs:
 
           - name: Windows x64
             os: windows-2025
-            arch: x64
             args: --no-sign
             rust-targets: ""
-            target: ""
-
-          # Native Windows ARM64 (Snapdragon and other ARM64 PCs). Tauri v2's
-          # WiX v3 MSI bundler does not support aarch64-pc-windows-msvc, so
-          # build the NSIS installer (`*-arm64-setup.exe`) plus MSIX, portable
-          # zip, and plain binary.
-          - name: Windows arm64
-            os: windows-11-arm
-            arch: arm64
-            args: --target aarch64-pc-windows-msvc --bundles nsis --no-sign
-            rust-targets: aarch64-pc-windows-msvc
-            target: aarch64-pc-windows-msvc
 
           # macOS bundles are Developer ID signed and notarized via the
           # APPLE_* secrets wired into the tauri-action step below, so users can
@@ -70,7 +57,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Rust target
+      - name: Install macOS Rust target
         if: matrix.rust-targets != ''
         run: rustup target add ${{ matrix.rust-targets }}
 
@@ -146,10 +133,7 @@ jobs:
         id: build_msix
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          WIN_ARCH: ${{ matrix.arch }}
-          WIN_TARGET: ${{ matrix.target }}
-        run: ./packaging/msix/build-msix.ps1 -Architecture $env:WIN_ARCH -Target $env:WIN_TARGET
+        run: ./packaging/msix/build-msix.ps1
 
       - name: Upload MSIX release asset
         if: runner.os == 'Windows'
@@ -167,10 +151,7 @@ jobs:
         id: build_portable
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          WIN_ARCH: ${{ matrix.arch }}
-          WIN_TARGET: ${{ matrix.target }}
-        run: ./packaging/portable/build-portable.ps1 -Architecture $env:WIN_ARCH -Target $env:WIN_TARGET
+        run: ./packaging/portable/build-portable.ps1
 
       - name: Upload portable zip release asset
         if: runner.os == 'Windows'
@@ -397,6 +378,6 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@4ffc7888bffd451b357355dc214d43bb9f23917e # v2
         with:
           identifier: OpenGeos.GeoLibre
-          installers-regex: '_(x64|arm64)-setup\.exe$'
+          installers-regex: '_x64-setup\.exe$'
           fork-user: giswqs
           token: ${{ env.WINGET_TOKEN }}
