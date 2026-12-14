@@ -74,7 +74,7 @@ mod live_relay {
         const UNAVAILABLE: &str = "Live MCP is only available in GeoLibre Desktop.";
 
         #[tauri::command]
-        pub(crate) fn live_relay_set_access(enabled: bool) -> Result<(), String> {
+        pub(crate) async fn live_relay_set_access(enabled: bool) -> Result<(), String> {
             // Turning it off is a no-op here; the app syncs the (default off)
             // setting at every launch and must not see an error for that.
             if enabled {
@@ -225,6 +225,18 @@ mod native_duckdb {
     }
 
     #[tauri::command]
+    pub async fn export_native_vector_file_stream(
+        _app: tauri::AppHandle,
+        _path: String,
+        _layer: Option<String>,
+        _override_source_crs: Option<String>,
+        _bbox: Option<[f64; 4]>,
+        _format: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        Err("Native DuckDB is not enabled in this build.".to_string())
+    }
+
+    #[tauri::command]
     pub async fn load_native_vector_file_binary(
         _path: String,
         _layer: Option<String>,
@@ -253,6 +265,7 @@ mod postgis_tiles;
 // Android (issue #1667, #3570).
 mod secure_store;
 mod sidecar;
+mod sigv4;
 
 #[cfg(not(any(feature = "mas", target_os = "ios")))]
 use earth_engine_oauth::EarthEngineOAuthState;
@@ -344,6 +357,13 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("local-vector", |ctx, request, responder| {
             local_vector_tiles::handle_local_vector_protocol(
+                ctx.app_handle().clone(),
+                request,
+                responder,
+            );
+        })
+        .register_asynchronous_uri_scheme_protocol("local-media", |ctx, request, responder| {
+            local_media_protocol::handle_local_media_export_protocol(
                 ctx.app_handle().clone(),
                 request,
                 responder,
@@ -475,6 +495,9 @@ pub fn run() {
             plugins_io::uninstall_external_plugin_archive,
             native_duckdb::load_native_vector_file,
             native_duckdb::load_native_vector_file_binary,
+            native_duckdb::export_native_vector_file_stream,
+            local_media_protocol::release_local_media_export,
+            local_vector_tiles::cancel_local_vector_tiles,
             desktop_updater::check_desktop_update,
             desktop_updater::install_desktop_update,
             plugins_io::load_external_plugin_bundles,

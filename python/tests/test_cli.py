@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from geolibre.cli import (
     run_workflow,
     validate_project,
 )
+from geolibre.cli.convert import _detect_format, _parse_wkt_geometry
 from geolibre.cli.diff import compare_png_images, decode_png
 from geolibre.cli.render import _compute_layers_bbox, _project, encode_png
 
@@ -344,6 +347,80 @@ class TestCliRun:
 
 
 class TestCliRenderAndDiff:
+    @pytest.mark.parametrize(
+        ("project", "message"),
+        [
+            ([], "Project root must be a JSON object"),
+            ("project", "Project root must be a JSON object"),
+            (None, "Project root must be a JSON object"),
+            (3, "Project root must be a JSON object"),
+            ({}, "Project must contain a layers array"),
+            ({"layers": None}, "Project must contain a layers array"),
+            ({"layers": {"id": "x"}}, "Project must contain a layers array"),
+            ({"layers": ["x"]}, "Layer at index 0 is not an object"),
+            ({"layers": [None]}, "Layer at index 0 is not an object"),
+            ({"layers": [{}]}, "Layer at index 0 lacks a valid id"),
+            ({"layers": [{"id": ""}]}, "Layer at index 0 lacks a valid id"),
+            ({"layers": [{"id": "   "}]}, "Layer at index 0 lacks a valid id"),
+            ({"layers": [{"id": 1}]}, "Layer at index 0 lacks a valid id"),
+            ({"layers": [{"id": True}]}, "Layer at index 0 lacks a valid id"),
+            (
+                {"layers": [{"id": "duplicate"}, {"id": "duplicate"}]},
+                "Duplicate layer id: duplicate",
+            ),
+        ],
+    )
+    def test_diff_rejects_malformed_projects(
+        self, tmp_path: Path, project: object, message: str
+    ) -> None:
+        before = tmp_path / "before.geolibre.json"
+        after = tmp_path / "after.geolibre.json"
+        valid_project = {"layers": []}
+        before.write_text(json.dumps(project), encoding="utf-8")
+        after.write_text(json.dumps(valid_project), encoding="utf-8")
+
+        with pytest.raises(ValueError, match=rf"{re.escape(str(before))}: {re.escape(message)}"):
+            diff_projects(before, after)
+
+        before.write_text(json.dumps(valid_project), encoding="utf-8")
+        after.write_text(json.dumps(project), encoding="utf-8")
+        with pytest.raises(ValueError, match=rf"{re.escape(str(after))}: {re.escape(message)}"):
+            diff_projects(before, after)
+
+    def test_diff_preserves_layer_ids_with_surrounding_spaces(self, tmp_path: Path) -> None:
+        before = tmp_path / "before.geolibre.json"
+        after = tmp_path / "after.geolibre.json"
+        before_layer = {"id": " a ", "name": "Before", "type": "geojson"}
+        after_layer = {"id": " a ", "name": "After", "type": "geojson"}
+        before.write_text(
+            json.dumps({"version": 1, "layers": [before_layer]}),
+            encoding="utf-8",
+        )
+        after.write_text(
+            json.dumps({"version": 1, "layers": [after_layer]}),
+            encoding="utf-8",
+        )
+
+        report = diff_projects(before, after)
+
+        assert validate_project(before).passed is True
+        assert validate_project(after).passed is True
+        assert [entry.layer_id for entry in report.modified_layers] == [" a "]
+        assert report.modified_layers[0].changed_fields == ["name"]
+
+    def test_cli_diff_rejects_malformed_layer_containers(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        (tmp_path / "old").mkdir()
+        (tmp_path / "new").mkdir()
+        before = tmp_path / "old" / "project.geolibre.json"
+        after = tmp_path / "new" / "project.geolibre.json"
+        before.write_text(json.dumps({"layers": []}), encoding="utf-8")
+        after.write_text(json.dumps({"layers": {"id": "after"}}), encoding="utf-8")
+
+        assert main(["diff", str(before), str(after), "--json"]) == 2
+        assert f"{after}: Project must contain a layers array." in capsys.readouterr().err
+
     def test_render_png_svg_geopdf_and_atlas(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -755,7 +832,557 @@ class TestCliRenderAndDiff:
         assert decode_png(encode_png(4, 4, buf))[2] == buf
 
 
+def _require_kml_driver(modes: str = "rw") -> None:
+    """Skip the calling test unless geopandas, pyogrio and GDAL's KML driver are usable.
+
+    Args:
+        modes: The KML driver modes the test needs, e.g. ``"r"`` or ``"rw"``.
+    """
+    pytest.importorskip("geopandas")
+    pyogrio = pytest.importorskip("pyogrio")
+    available = pyogrio.list_drivers().get("KML", "")
+    if not all(mode in available for mode in modes):
+        pytest.skip(f"GDAL KML driver lacks mode(s) {modes!r}")
+
+
 class TestCliConvert:
+    def test_convert_detects_kml_but_rejects_kmz(self) -> None:
+        assert _detect_format(Path("points.kml")) == "kml"
+        assert _detect_format(Path("POINTS.KML")) == "kml"
+        with pytest.raises(ValueError, match=r"Unsupported geospatial file format: '\.kmz'"):
+            _detect_format(Path("points.kmz"))
+
+    def test_convert_round_trips_geojson_through_kml(self, tmp_path: Path, request) -> None:
+        _require_kml_driver()
+        gpd = pytest.importorskip("geopandas")
+        # When fiona is installed, pin the global default to it so the test
+        # proves the KML paths select pyogrio explicitly instead of relying on
+        # the default engine. Without fiona the default is pyogrio anyway.
+        try:
+            import fiona  # noqa: F401  # type: ignore[import-untyped]
+        except ImportError:
+            pass
+        else:
+            previous_engine = gpd.options.io_engine
+            gpd.options.io_engine = "fiona"
+            request.addfinalizer(lambda: setattr(gpd.options, "io_engine", previous_engine))
+
+        geojson_in = tmp_path / "points.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "geometry": {
+                                "type": "Point",
+                                "coordinates": [-122.4194, 37.7749],
+                            },
+                            "properties": {
+                                "label": "San Francisco",
+                                "count": 3,
+                                "large_count": 2**31,
+                                "ratio": 1.5,
+                                "active": True,
+                                "missing": None,
+                            },
+                        },
+                        {
+                            "type": "Feature",
+                            "geometry": None,
+                            "properties": {
+                                "label": "No geometry",
+                                "count": 4,
+                                "large_count": 2**31 + 1,
+                                "ratio": 2.5,
+                                "active": False,
+                                "missing": None,
+                            },
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        kml_out = tmp_path / "points.kml"
+        geojson_out = tmp_path / "roundtrip.geojson"
+
+        kml_report = convert_dataset(geojson_in, kml_out)
+        geojson_report = convert_dataset(kml_out, geojson_out)
+
+        assert kml_report.output_format == "kml"
+        assert kml_report.feature_count == 2
+        assert geojson_report.input_format == "kml"
+        assert geojson_report.feature_count == 2
+        roundtrip = json.loads(geojson_out.read_text(encoding="utf-8"))
+        assert len(roundtrip["features"]) == 2
+        assert sum(feature["geometry"] is None for feature in roundtrip["features"]) == 1
+        point = next(
+            feature for feature in roundtrip["features"] if feature["geometry"] is not None
+        )
+        assert point["geometry"]["type"] == "Point"
+        assert point["geometry"]["coordinates"][:2] == [-122.4194, 37.7749]
+        assert point["properties"]["label"] == "San Francisco"
+        assert isinstance(point["properties"]["label"], str)
+        assert point["properties"]["count"] == 3
+        assert isinstance(point["properties"]["count"], int)
+        assert point["properties"]["large_count"] == "2147483648"
+        assert sorted(feature["properties"]["active"] for feature in roundtrip["features"]) == [
+            0,
+            1,
+        ]
+        assert point["properties"]["ratio"] == 1.5
+        assert isinstance(point["properties"]["ratio"], float)
+
+    def test_convert_kml_with_nullable_integer_property(self, tmp_path: Path) -> None:
+        _require_kml_driver()
+
+        geojson_in = tmp_path / "nullable.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "Point", "coordinates": [0, 0]},
+                            "properties": {"count": 1},
+                        },
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "Point", "coordinates": [1, 1]},
+                            "properties": {"count": None},
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        kml_out = tmp_path / "nullable.kml"
+        geojson_out = tmp_path / "nullable-roundtrip.geojson"
+
+        convert_dataset(geojson_in, kml_out)
+        convert_dataset(kml_out, geojson_out)
+
+        roundtrip = json.loads(geojson_out.read_text(encoding="utf-8"))
+        assert len(roundtrip["features"]) == 2
+        assert roundtrip["features"][0]["properties"]["count"] == 1.0
+        assert roundtrip["features"][1]["properties"]["count"] is None
+
+    def test_convert_kml_output_folder_name(self, tmp_path: Path) -> None:
+        _require_kml_driver()
+        pyogrio = pytest.importorskip("pyogrio")
+
+        geojson_in = tmp_path / "point.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "Point", "coordinates": [-122, 37]},
+                            "properties": {},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        default_out = tmp_path / "default_folder.kml"
+        named_out = tmp_path / "named-folder.kml"
+        convert_dataset(geojson_in, default_out)
+        convert_dataset(geojson_in, named_out, layer_name="Cities")
+
+        assert pyogrio.list_layers(default_out)[0][0] == "default_folder"
+        assert pyogrio.list_layers(named_out)[0][0] == "Cities"
+
+    def test_convert_kml_without_pyogrio_raises_install_hint(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """KML conversion fails with an install hint instead of reading one folder."""
+        pytest.importorskip("geopandas")
+        kml_in = tmp_path / "point.kml"
+        kml_in.write_text(
+            """<kml xmlns="http://www.opengis.net/kml/2.2"><Document><Folder>
+<name>Point</name><Placemark><Point><coordinates>-122,37</coordinates></Point></Placemark>
+</Folder></Document></kml>""",
+            encoding="utf-8",
+        )
+        monkeypatch.setitem(sys.modules, "pyogrio", None)
+
+        with pytest.raises(RuntimeError, match=r"requires pyogrio"):
+            convert_dataset(kml_in, tmp_path / "point.geojson")
+
+    def test_convert_kml_failed_write_keeps_existing_output(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A failed KML write leaves the previous output and no temp file behind."""
+        _require_kml_driver()
+        gpd = pytest.importorskip("geopandas")
+        geojson_in = tmp_path / "point.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "Point", "coordinates": [-122, 37]},
+                            "properties": {},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        kml_out = tmp_path / "point.kml"
+        kml_out.write_text("previous", encoding="utf-8")
+
+        def failing_to_file(self, path, *args, **kwargs):
+            Path(path).write_text("partial", encoding="utf-8")
+            raise OSError("disk full")
+
+        monkeypatch.setattr(gpd.GeoDataFrame, "to_file", failing_to_file)
+
+        with pytest.raises(OSError, match="disk full"):
+            convert_dataset(geojson_in, kml_out)
+
+        assert kml_out.read_text(encoding="utf-8") == "previous"
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["point.geojson", "point.kml"]
+
+    def test_convert_kml_requires_layer_for_multiple_folders(self, tmp_path: Path) -> None:
+        _require_kml_driver("r")
+
+        kml_in = tmp_path / "folders.kml"
+        kml_in.write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Folder>
+      <name>Alpha</name>
+      <Placemark><name>A</name><Point><coordinates>-122,37</coordinates></Point></Placemark>
+    </Folder>
+    <Folder>
+      <name>Beta</name>
+      <Placemark><name>B</name><Point><coordinates>-121,38</coordinates></Point></Placemark>
+    </Folder>
+  </Document>
+</kml>
+""",
+            encoding="utf-8",
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"KML contains multiple layers: Alpha, Beta\. Select one with --layer\.",
+        ):
+            convert_dataset(kml_in, tmp_path / "all.geojson")
+
+        report = convert_dataset(
+            kml_in,
+            tmp_path / "alpha.geojson",
+            layer_name="Alpha",
+        )
+        assert report.feature_count == 1
+        selected = json.loads((tmp_path / "alpha.geojson").read_text(encoding="utf-8"))
+        assert selected["features"][0]["properties"]["Name"] == "A"
+
+    @pytest.mark.parametrize(
+        "wkt",
+        [
+            "LINESTRING (0 0, 1 1) trailing",
+            "MULTIPOINT (0 0, 1 1) junk",
+            "LINESTRINGEVIL (0 0, 1 1)",
+            "POLYGONAL ((0 0, 1 0, 0 0))",
+            "LINESTRING (0 0, 1 1",
+            "POLYGON ((0 0, 1 0, 0 0)",
+            "LINESTRING (0 0), (1 1)",
+            "POLYGON ((0 0, 1 0, 0 0), junk)",
+            "POLYGON ((0 0, 1 0, 0 0)) (1 1, 2 2, 1 1))",
+            "MULTIPOINT ((0 0), junk)",
+            "MULTILINESTRING ((0 0, 1 1) x (2 2, 3 3))",
+            "MULTIPOLYGON (((0 0, 1 0, 0 0)) junk)",
+            "POLYGON (, (0 0, 1 0, 0 0))",
+            "MULTILINESTRING ((0 0, 1 1),)",
+            "MULTIPOLYGON (((0 0, 1 0, 0 0)),, ((2 2, 3 2, 2 2)))",
+            "MULTIPOINT ((0 0, 1 1))",
+            "POLYGON ((0 0, 1 0, 1 1, 0 0), ((1 1, 2 2)))",
+        ],
+    )
+    def test_convert_rejects_invalid_non_point_wkt(self, tmp_path: Path, wkt: str) -> None:
+        csv_in = tmp_path / "invalid-shape.csv"
+        csv_in.write_text(f'id,wkt\n1,"{wkt}"\n', encoding="utf-8")
+        output_path = tmp_path / "invalid-shape.geojson"
+
+        with pytest.raises(ValueError) as exc_info:
+            convert_dataset(csv_in, output_path)
+
+        assert str(exc_info.value) == (
+            f"Unsupported or invalid WKT geometry at row 2 in invalid-shape.csv: {wkt!r}"
+        )
+        assert not output_path.exists()
+
+    def test_convert_rejects_keyword_followed_by_long_whitespace_and_junk(
+        self, tmp_path: Path
+    ) -> None:
+        wkt = "LINESTRING" + " " * 5000 + "x"
+        csv_in = tmp_path / "invalid-shape.csv"
+        csv_in.write_text(f'id,wkt\n1,"{wkt}"\n', encoding="utf-8")
+
+        with pytest.raises(ValueError) as exc_info:
+            convert_dataset(csv_in, tmp_path / "invalid-shape.geojson")
+
+        assert str(exc_info.value) == (
+            f"Unsupported or invalid WKT geometry at row 2 in invalid-shape.csv: {wkt!r}"
+        )
+
+    @pytest.mark.parametrize(
+        ("wkt", "reason"),
+        [
+            ("LINESTRING (0 nope, 1 1)", "could not convert string to float: 'nope'"),
+            (
+                "POLYGON ((0 0, 1 nope, 0 0))",
+                "could not convert string to float: 'nope'",
+            ),
+            (
+                "MULTIPOLYGON (((0 0, 1 0, nope 0, 0 0)))",
+                "could not convert string to float: 'nope'",
+            ),
+            ("LINESTRING (0 NaN, 1 1)", "Non-finite coordinate in WKT: '0 NaN'"),
+        ],
+    )
+    def test_convert_reports_context_for_non_point_numeric_errors(
+        self, tmp_path: Path, wkt: str, reason: str
+    ) -> None:
+        csv_in = tmp_path / "invalid-numeric-shape.csv"
+        csv_in.write_text(f'id,wkt\n1,"{wkt}"\n', encoding="utf-8")
+        output_path = tmp_path / "invalid-numeric-shape.geojson"
+
+        with pytest.raises(ValueError) as exc_info:
+            convert_dataset(csv_in, output_path)
+
+        assert str(exc_info.value) == (
+            "Unsupported or invalid WKT geometry at row 2 in "
+            f"invalid-numeric-shape.csv: {wkt!r} ({reason})"
+        )
+        assert isinstance(exc_info.value.__cause__, ValueError)
+        assert str(exc_info.value.__cause__) == reason
+        assert not output_path.exists()
+
+    @pytest.mark.parametrize(
+        ("wkt", "expected_geometry"),
+        [
+            (
+                "linestring (0 0, 1 1)",
+                {"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]},
+            ),
+            (
+                "LINESTRING Z (0 0 2, 1 1 3)",
+                {
+                    "type": "LineString",
+                    "coordinates": [[0.0, 0.0, 2.0], [1.0, 1.0, 3.0]],
+                },
+            ),
+            (
+                "POLYGON ((0 0, 1 0, 1 1, 0 0))",
+                {
+                    "type": "Polygon",
+                    "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]],
+                },
+            ),
+            (
+                "LINESTRINGZ(0 0 1, 1 1 2)",
+                {
+                    "type": "LineString",
+                    "coordinates": [[0.0, 0.0, 1.0], [1.0, 1.0, 2.0]],
+                },
+            ),
+            # Known limitation, unchanged by this parser: the Z/M tag is not
+            # interpreted, so an M ordinate in third position is read as the
+            # GeoJSON altitude and a fourth ordinate is dropped.
+            (
+                "POLYGONM((0 0 7, 1 0 8, 1 1 9, 0 0 7))",
+                {
+                    "type": "Polygon",
+                    "coordinates": [
+                        [
+                            [0.0, 0.0, 7.0],
+                            [1.0, 0.0, 8.0],
+                            [1.0, 1.0, 9.0],
+                            [0.0, 0.0, 7.0],
+                        ]
+                    ],
+                },
+            ),
+            (
+                "MULTIPOINTZM(0 0 1 7, 1 1 2 8)",
+                {
+                    "type": "MultiPoint",
+                    "coordinates": [[0.0, 0.0, 1.0], [1.0, 1.0, 2.0]],
+                },
+            ),
+            (
+                "MULTIPOINT ((0 0), (1 1))",
+                {"type": "MultiPoint", "coordinates": [[0.0, 0.0], [1.0, 1.0]]},
+            ),
+            (
+                "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))",
+                {
+                    "type": "MultiLineString",
+                    "coordinates": [
+                        [[0.0, 0.0], [1.0, 1.0]],
+                        [[2.0, 2.0], [3.0, 3.0]],
+                    ],
+                },
+            ),
+            (
+                "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)))",
+                {
+                    "type": "MultiPolygon",
+                    "coordinates": [
+                        [
+                            [
+                                [0.0, 0.0],
+                                [1.0, 0.0],
+                                [1.0, 1.0],
+                                [0.0, 0.0],
+                            ]
+                        ]
+                    ],
+                },
+            ),
+        ],
+    )
+    def test_convert_accepts_valid_non_point_wkt(
+        self, tmp_path: Path, wkt: str, expected_geometry: dict[str, object]
+    ) -> None:
+        csv_in = tmp_path / "shape.csv"
+        csv_in.write_text(f'id,wkt\n1,"{wkt}"\n', encoding="utf-8")
+        output_path = tmp_path / "shape.geojson"
+
+        assert convert_dataset(csv_in, output_path).feature_count == 1
+        converted = json.loads(output_path.read_text(encoding="utf-8"))
+        assert converted["features"][0]["geometry"] == expected_geometry
+
+    @pytest.mark.parametrize(
+        ("wkt", "expected_geometry"),
+        [
+            ("POLYGON ()", {"type": "Polygon", "coordinates": []}),
+            ("MULTIPOLYGON (())", {"type": "MultiPolygon", "coordinates": [[]]}),
+        ],
+    )
+    def test_parse_wkt_accepts_main_compatible_empty_group_lists(
+        self, wkt: str, expected_geometry: dict[str, object]
+    ) -> None:
+        assert _parse_wkt_geometry(wkt) == expected_geometry
+
+    @pytest.mark.parametrize(
+        ("geometry_type", "expected_wkt"),
+        [
+            ("MultiPoint", "MULTIPOINT ()"),
+            ("LineString", "LINESTRING ()"),
+            ("MultiLineString", "MULTILINESTRING ()"),
+            ("MultiPolygon", "MULTIPOLYGON ()"),
+            # Polygon is absent on purpose: POLYGON () is accepted on read, but
+            # _geometry_to_wkt refuses to write an empty Polygon.
+        ],
+    )
+    def test_convert_round_trips_empty_geometry_through_csv(
+        self, tmp_path: Path, geometry_type: str, expected_wkt: str
+    ) -> None:
+        geojson_in = tmp_path / "empty.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": geometry_type, "coordinates": []},
+                            "properties": {},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        csv_out = tmp_path / "empty.csv"
+        geojson_out = tmp_path / "round-trip.geojson"
+
+        convert_dataset(geojson_in, csv_out)
+        assert expected_wkt in csv_out.read_text(encoding="utf-8")
+        convert_dataset(csv_out, geojson_out)
+
+        converted = json.loads(geojson_out.read_text(encoding="utf-8"))
+        geometry = converted["features"][0]["geometry"]
+        assert geometry == {"type": geometry_type, "coordinates": []}
+
+    def test_convert_rejects_point_wkt_with_trailing_coordinates(self, tmp_path: Path) -> None:
+        csv_in = tmp_path / "invalid-point.csv"
+        csv_in.write_text('id,wkt\n1,"POINT (1 2, 99 88)"\n', encoding="utf-8")
+        output_path = tmp_path / "invalid-point.geojson"
+
+        with pytest.raises(
+            ValueError,
+            match="Unsupported or invalid WKT geometry at row 2",
+        ):
+            convert_dataset(csv_in, output_path)
+        assert not output_path.exists()
+
+    def test_convert_rejects_point_wkt_with_trailing_text(self, tmp_path: Path) -> None:
+        csv_in = tmp_path / "invalid-point.csv"
+        csv_in.write_text('id,wkt\n1,"POINT (1 2 junk)"\n', encoding="utf-8")
+        output_path = tmp_path / "invalid-point.geojson"
+
+        with pytest.raises(
+            ValueError,
+            match="Unsupported or invalid WKT geometry at row 2",
+        ):
+            convert_dataset(csv_in, output_path)
+        assert not output_path.exists()
+
+    @pytest.mark.parametrize("wkt", ["POINT (1 2 3 -)", "POINT (1 2 e)"])
+    def test_convert_rejects_point_wkt_with_malformed_ordinate(
+        self, tmp_path: Path, wkt: str
+    ) -> None:
+        csv_in = tmp_path / "invalid-point.csv"
+        csv_in.write_text(f'id,wkt\n1,"{wkt}"\n', encoding="utf-8")
+        output_path = tmp_path / "invalid-point.geojson"
+
+        with pytest.raises(
+            ValueError,
+            match="Unsupported or invalid WKT geometry at row 2",
+        ):
+            convert_dataset(csv_in, output_path)
+        assert not output_path.exists()
+
+    @pytest.mark.parametrize(
+        ("wkt", "coordinates"),
+        [
+            ("POINT (1 2)", [1.0, 2.0]),
+            ("POINT Z (1 2 3)", [1.0, 2.0, 3.0]),
+            ("POINT ZM (1 2 3 4)", [1.0, 2.0, 3.0]),
+            ("POINT ZM (1 2 3 1e999)", [1.0, 2.0, 3.0]),
+            ("POINT( 1   2 )", [1.0, 2.0]),
+        ],
+    )
+    def test_convert_accepts_valid_point_wkt(
+        self, tmp_path: Path, wkt: str, coordinates: list[float]
+    ) -> None:
+        csv_in = tmp_path / "point.csv"
+        csv_in.write_text(f'id,wkt\n1,"{wkt}"\n', encoding="utf-8")
+        output_path = tmp_path / "point.geojson"
+
+        assert convert_dataset(csv_in, output_path).feature_count == 1
+        converted = json.loads(output_path.read_text(encoding="utf-8"))
+        assert converted["features"][0]["geometry"] == {
+            "type": "Point",
+            "coordinates": coordinates,
+        }
+
     def test_convert_between_geojson_csv_tsv_and_ndjson(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -805,6 +1432,61 @@ class TestCliConvert:
 
         # Unsupported extension errors cleanly
         assert main(["convert", str(csv_in), str(tmp_path / "out.xyz")]) == 2
+
+    @pytest.mark.parametrize("suffix", ["csv", "tsv"])
+    @pytest.mark.parametrize("property_name", ["wkt", "WKT"])
+    def test_convert_rejects_point_wkt_property_collision(
+        self, tmp_path: Path, suffix: str, property_name: str
+    ) -> None:
+        geojson_in = tmp_path / "point.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "Point", "coordinates": [10, 20]},
+                            "properties": {property_name: "POINT (99 88)"},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        output_path = tmp_path / f"point.{suffix}"
+        with pytest.raises(
+            ValueError,
+            match=(
+                "Cannot write tabular output: feature properties already contain a 'wkt' "
+                "column, which is reserved for the geometry. Rename the 'wkt' property and retry"
+            ),
+        ):
+            convert_dataset(geojson_in, output_path)
+        assert not output_path.exists()
+
+    def test_convert_reports_point_wkt_property_collision(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        geojson_in = tmp_path / "point.geojson"
+        geojson_in.write_text(
+            json.dumps(
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [10, 20]},
+                    "properties": {"wkt": "POINT (99 88)"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert main(["convert", str(geojson_in), str(tmp_path / "point.csv")]) == 2
+        assert not (tmp_path / "point.csv").exists()
+        assert capsys.readouterr().err == (
+            "Error: Cannot write tabular output: feature properties already contain a 'wkt' "
+            "column, which is reserved for the geometry. Rename the 'wkt' property and retry.\n"
+        )
 
     @pytest.mark.parametrize(
         "invalid_member",

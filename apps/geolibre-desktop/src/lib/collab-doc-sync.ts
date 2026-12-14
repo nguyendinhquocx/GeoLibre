@@ -48,12 +48,17 @@ export const LOCAL_ONLY_KEYS: ReadonlySet<string> = new Set([
 export interface DocSyncHost {
   /** Send a frame to the relay; false when the socket is not open. */
   send: (message: ClientMessage) => boolean;
+  /** Optional binary frame sender used when `crdt-bin-v1` is negotiated. */
+  sendBinary?: (data: Uint8Array) => boolean;
+  /** Whether the current connection negotiated `crdt-bin-v1` binary framing. */
+  useBinary?: () => boolean;
   /**
    * Put the document's project into the store. `initial` is true for the
    * first apply after joining, when the store holds the participant's own
-   * project rather than the session's.
+   * project rather than the session's. `localHistoryOnly` is true when the
+   * apply reflects only local undo/redo steps with no intervening remote edits.
    */
-  applyProject: (project: GeoLibreProject, initial: boolean) => void;
+  applyProject: (project: GeoLibreProject, initial: boolean, localHistoryOnly?: boolean) => void;
   /** The participant's current project, to seed an empty session document. */
   seedProject: () => Promise<GeoLibreProject | null>;
   canEdit: () => boolean;
@@ -78,6 +83,7 @@ export class CollabDocSync {
   private paused = false;
   private destroyed = false;
   private applyTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingRemoteApply = false;
   private chunkCounter = 0;
   /** When the last update went out; a refusal right after it may concern it. */
   private lastSentAt = -Infinity;
@@ -108,8 +114,31 @@ export class CollabDocSync {
    */
   start(): void {
     this.assembler.forget(REMOTE_ORIGIN);
-    const vector = this.crdt.encodeBase64(this.crdt.Y.encodeStateVector(this.project.doc));
+    const stateVector = this.crdt.Y.encodeStateVector(this.project.doc);
+    if (this.host.useBinary?.() && this.host.sendBinary) {
+      this.host.sendBinary(this.crdt.encodeClientBinaryDocSync(stateVector));
+      return;
+    }
+    const vector = this.crdt.encodeBase64(stateVector);
     this.host.send({ type: "doc-sync", stateVector: vector });
+  }
+
+  /**
+   * Handle a binary `crdt-bin-v1` relay frame. Returns true when consumed.
+   */
+  handleBinary(data: Uint8Array): boolean {
+    if (this.destroyed) return false;
+    const decoded = this.crdt.decodeBinaryServerFrame(data);
+    if (!decoded.ok) {
+      this.resync();
+      return true;
+    }
+    if (decoded.frame.type === "doc-update") {
+      this.applyRemoteUpdate(decoded.frame);
+      return true;
+    }
+    void this.finishSync(decoded.frame.stateVector);
+    return true;
   }
 
   /**
@@ -121,18 +150,7 @@ export class CollabDocSync {
     if (message.type === "doc-update") {
       // Frames from different origins never interleave mid-update (the relay
       // sends each update's chunks back to back), so one stream suffices.
-      const result = this.assembler.push(REMOTE_ORIGIN, message);
-      if (result.status === "complete") {
-        try {
-          this.crdt.Y.applyUpdate(this.project.doc, result.update, REMOTE_ORIGIN);
-        } catch {
-          this.resync();
-          return true;
-        }
-        if (this.synced) this.scheduleApply();
-      } else if (result.status === "error") {
-        this.resync();
-      }
+      this.applyRemoteUpdate(message);
       return true;
     }
     if (message.type === "doc-synced") {
@@ -188,12 +206,25 @@ export class CollabDocSync {
     return this.host.canEdit() && this.undoManager.redoStack.length > 0;
   }
 
+  private flushPendingRemoteApply(): void {
+    if (!this.pendingRemoteApply || this.destroyed) return;
+    if (this.applyTimer) {
+      clearTimeout(this.applyTimer);
+      this.applyTimer = null;
+    }
+    this.applyNow();
+  }
+
   undo(): void {
-    if (this.canUndo()) this.undoManager.undo();
+    if (!this.canUndo()) return;
+    this.flushPendingRemoteApply();
+    this.undoManager.undo();
   }
 
   redo(): void {
-    if (this.canRedo()) this.undoManager.redo();
+    if (!this.canRedo()) return;
+    this.flushPendingRemoteApply();
+    this.undoManager.redo();
   }
 
   /** Stop syncing and release the document. */
@@ -231,13 +262,23 @@ export class CollabDocSync {
 
   private sendUpdate(update: Uint8Array): void {
     this.lastSentAt = Date.now();
+    if (this.host.useBinary?.() && this.host.sendBinary) {
+      for (const frame of this.crdt.clientBinaryDocUpdateFrames(
+        update,
+        () => `u${++this.chunkCounter}`,
+      )) {
+        this.host.sendBinary(frame);
+      }
+      return;
+    }
     for (const frame of this.crdt.splitUpdate(update, () => `u${++this.chunkCounter}`)) {
       this.host.send({ type: "doc-update", ...frame });
     }
   }
 
-  private async finishSync(relayVector: string): Promise<void> {
-    const vector = this.crdt.decodeBase64(relayVector);
+  private async finishSync(relayVector: string | Uint8Array): Promise<void> {
+    const vector =
+      relayVector instanceof Uint8Array ? relayVector : this.crdt.decodeBase64(relayVector);
     const firstSync = !this.synced;
     this.synced = true;
     if (vector && this.host.canEdit() && !this.paused) {
@@ -261,6 +302,7 @@ export class CollabDocSync {
       this.host.onHistoryChange?.();
       return;
     }
+    this.pendingRemoteApply = true;
     this.applyNow();
     this.host.onHistoryChange?.();
   }
@@ -281,7 +323,35 @@ export class CollabDocSync {
       return;
     }
     this.initialApplied = true;
-    this.host.applyProject(this.read(), initial);
+    const localHistoryOnly = !initial && !this.pendingRemoteApply;
+    this.pendingRemoteApply = false;
+    this.host.applyProject(this.read(), initial, localHistoryOnly);
+  }
+
+  private applyRemoteUpdate(frame: {
+    update: string | Uint8Array;
+    chunk?: { id: string; index: number; count: number };
+  }): void {
+    const result = this.assembler.push(REMOTE_ORIGIN, frame);
+    if (result.status === "complete") {
+      if (this.synced && this.applyTimer && !this.pendingRemoteApply) {
+        clearTimeout(this.applyTimer);
+        this.applyTimer = null;
+        this.applyNow();
+      }
+      try {
+        this.crdt.Y.applyUpdate(this.project.doc, result.update, REMOTE_ORIGIN);
+      } catch {
+        this.resync();
+        return;
+      }
+      if (this.synced) {
+        this.pendingRemoteApply = true;
+        this.scheduleApply();
+      }
+    } else if (result.status === "error") {
+      this.resync();
+    }
   }
 
   private resync(): void {

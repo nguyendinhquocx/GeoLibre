@@ -38,6 +38,8 @@ import {
 import type { DataUrlLoadState } from "../../hooks/useDataUrlLoader";
 import { wikipediaLang } from "../../lib/knowledge";
 import { isMapClickModeActive } from "../../lib/map-click-modes";
+import { isTauri } from "../../lib/is-tauri";
+import { cancelLocalVectorTiles, hasNativeLocalVectorLayers } from "../../lib/native-local-engine";
 import { bindNetcdfProfileSamplesToProject } from "../../lib/netcdf-profile-store";
 import { useEmbedBridge } from "../../hooks/useEmbedBridge";
 import { useRasterIdentify } from "../../hooks/useRasterIdentify";
@@ -444,6 +446,67 @@ export function DesktopShell({
   });
   useMapControlLabels(mapControllerRef, mapReadyGeneration, t);
 
+  // Actively interrupt stale in-flight Rust `local-vector://` SQLite/DuckDB
+  // tile queries on `movestart`/`zoomstart` while any native local vector tile
+  // layer is loaded, and repair any still-visible source that received an HTTP
+  // 408 cancellation once movement settles (`moveend`).
+  useEffect(() => {
+    if (!isTauri()) return;
+    const map = mapControllerRef.current?.getMap();
+    if (!map) return;
+    const cancelledSources = new Set<string>();
+    const onCancelMove = () => {
+      if (!hasNativeLocalVectorLayers(useAppStore.getState().layers)) return;
+      void cancelLocalVectorTiles().catch(() => {});
+    };
+    const onError = (event: unknown) => {
+      if (!event || typeof event !== "object") return;
+      const sourceId =
+        "sourceId" in event && typeof event.sourceId === "string" ? event.sourceId : undefined;
+      const error = "error" in event ? event.error : undefined;
+      const status =
+        error && typeof error === "object" && "status" in error && typeof error.status === "number"
+          ? error.status
+          : undefined;
+      if (sourceId && status === 408) {
+        cancelledSources.add(sourceId);
+      }
+    };
+    const onMoveEnd = () => {
+      if (cancelledSources.size === 0) return;
+      const toRecover = [...cancelledSources];
+      cancelledSources.clear();
+      for (const sourceId of toRecover) {
+        const source = map.getSource(sourceId) as
+          | { tiles?: string[]; setTiles?: (tiles: string[]) => void }
+          | undefined;
+        if (
+          source &&
+          typeof source.setTiles === "function" &&
+          Array.isArray(source.tiles) &&
+          source.tiles.some(
+            (url) =>
+              typeof url === "string" &&
+              (url.startsWith("local-vector://") ||
+                url.startsWith("http://local-vector.localhost/")),
+          )
+        ) {
+          source.setTiles([...source.tiles]);
+        }
+      }
+    };
+    map.on("movestart", onCancelMove);
+    map.on("zoomstart", onCancelMove);
+    map.on("error", onError);
+    map.on("moveend", onMoveEnd);
+    return () => {
+      map.off("movestart", onCancelMove);
+      map.off("zoomstart", onCancelMove);
+      map.off("error", onError);
+      map.off("moveend", onMoveEnd);
+    };
+  }, [mapReadyGeneration]);
+
   const handleMapDiagnosticEvent = useMapDiagnosticEvents(t);
 
   const { addDroppedPhotos, addDroppedRasters, addFilePath, finishDrop } = useLayerImport({
@@ -485,6 +548,7 @@ export function DesktopShell({
   });
 
   return (
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions -- app-wide file drop zone; Add Data menu provides the keyboard path
     <div
       ref={shellRef}
       data-testid="desktop-shell"

@@ -783,6 +783,30 @@ export const MapCanvas = memo(function MapCanvas({
           });
         }
 
+        // Binary GeoArrow layers rendered via the shared deck.gl overlay also
+        // bypass MapLibre style layers; only pick eligible layers actually on the deck host.
+        if ((controller.current?.getGeoArrowDeckDescriptors().length ?? 0) > 0) {
+          const deckPickRadius = lastPointerTypeRef.current === "touch" ? 14 : 5;
+          for (const candidate of eligibleLayers) {
+            if (!controller.current?.isGeoArrowDeckLayer(candidate.id)) continue;
+            const result = controller.current.identifyGeoArrowLayerAtPoint(
+              candidate.id,
+              {
+                x: event.point.x,
+                y: event.point.y,
+              },
+              deckPickRadius,
+            );
+            if (!result) continue;
+            hits.push({
+              layer: candidate,
+              properties: result.properties,
+              feature: result.feature,
+              featureId: result.featureId,
+            });
+          }
+        }
+
         const activate = (hit: GlobalIdentifyHit) => {
           selectLayer(hit.layer.id);
           selectFeature(hit.featureId);
@@ -1232,8 +1256,19 @@ export const MapCanvas = memo(function MapCanvas({
         return;
       }
 
-      if (isElevation3dVectorLayer(layer)) {
-        const result = elevation3dBridge()?.identifyLayerAtPoint?.(layer.id, event.point);
+      const isGeoArrowDeck = controller.current?.isGeoArrowDeckLayer(layer.id) === true;
+      if (isElevation3dVectorLayer(layer) || isGeoArrowDeck) {
+        const deckPickRadius = lastPointerTypeRef.current === "touch" ? 14 : 5;
+        const result = isGeoArrowDeck
+          ? controller.current?.identifyGeoArrowLayerAtPoint(
+              layer.id,
+              {
+                x: event.point.x,
+                y: event.point.y,
+              },
+              deckPickRadius,
+            )
+          : elevation3dBridge()?.identifyLayerAtPoint?.(layer.id, event.point);
         if (!result) {
           clearIdentifyResult();
           return;
@@ -1241,7 +1276,7 @@ export const MapCanvas = memo(function MapCanvas({
         const content = createIdentifyPopupElement(
           layer.name,
           result.properties,
-          result.featureId,
+          result.featureId ?? undefined,
           {
             popup: layer.popup,
             fieldVisibility: layer.fieldVisibility,
@@ -1313,6 +1348,7 @@ export const MapCanvas = memo(function MapCanvas({
       // Starting a selection gesture turns Identify off, so this cleanup runs
       // after the gesture has already claimed the crosshair — leave its cursor
       // alone rather than resetting it out from under the drawing.
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally reads live ref at cleanup time to check whether a selection gesture claimed the crosshair
       if (!featureSelectionActive.current) setMapLibreIdentifyCursor(map, false);
     };
   }, [
@@ -1632,9 +1668,12 @@ export const MapCanvas = memo(function MapCanvas({
   // applyStoreView, not applyView: the store's echo of a view the map itself
   // wrote on moveend must not jump, or it stops any camera move a plugin or
   // script started since (issue #3083).
+  const mapViewLng = mapView.center[0];
+  const mapViewLat = mapView.center[1];
   useEffect(() => {
     controller.current?.applyStoreView(mapView);
-  }, [mapView.center[0], mapView.center[1], mapView.zoom, mapView.bearing, mapView.pitch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on camera primitives so equal-valued mapView objects do not re-apply
+  }, [mapViewLng, mapViewLat, mapView.zoom, mapView.bearing, mapView.pitch]);
 
   // The map container sits inside a host element React owns. A control may
   // reparent the container (the Time Slider wraps it in a flex column to dock

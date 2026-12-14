@@ -215,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
         "convert",
         help=(
             "Convert between GeoJSON, NDJSON, CSV/TSV, GeoParquet, FlatGeobuf, "
-            "GeoPackage, and Shapefile."
+            "GeoPackage, Shapefile, and KML."
         ),
     )
     p_convert.add_argument("input", type=Path, help="Input dataset path.")
@@ -227,7 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--lat-field", default=None, help="Latitude column name for CSV/TSV inputs."
     )
     p_convert.add_argument(
-        "--layer", default=None, help="Layer name for GeoPackage inputs/outputs."
+        "--layer", default=None, help="Layer name for GeoPackage or KML inputs/outputs."
     )
     p_convert.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output.")
 
@@ -252,7 +252,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--image-before", type=Path, default=None, help="Baseline rendered PNG.")
     p_diff.add_argument("--image-after", type=Path, default=None, help="Updated rendered PNG.")
     p_diff.add_argument(
-        "--diff-image", type=Path, default=None, help="Optional highlighted PNG diff output."
+        "--diff-image",
+        type=Path,
+        default=None,
+        help="Highlighted PNG diff output; requires --image-before and --image-after.",
     )
     p_diff.add_argument(
         "--tolerance",

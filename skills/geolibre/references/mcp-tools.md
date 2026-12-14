@@ -213,8 +213,22 @@ set_layer_metadata(path, layer, title=None, abstract=None, keywords=None,
                    merge=True)
 classify_layer(path, layer, column, class_count=5, colormap="viridis",
                scheme="equal-interval")
+classify_bivariate_layer(path, layer, x_field, y_field, grid_size=3,
+                         method="quantile", palette="stevens-pink-blue",
+                         x_label=None, y_label=None, missing_color="#cbd5e1")
 list_layer_properties(path, layer)
 set_layer_filter(path, layer, expression=None)
+list_quick_filters(path, layer)
+add_quick_filter(path, layer, field, kind, filter_id=None, enabled=None,
+                 values=None, include_blank=None, min_value=None,
+                 max_value=None, start=None, end=None, date_kind=None,
+                 operator=None, text=None, overwrite=False)
+set_quick_filters(path, layer, filters)
+remove_quick_filter(path, layer, filter_ref)
+set_layer_derivation(path, layer, kind=None, tool_id=None, parameters=None,
+                     parameter_bindings=None, sql=None, engine="duckdb",
+                     upstream_layer_ids=None, parameter_ids=None,
+                     model_id=None, output_node_id=None, auto_update=True)
 set_floor_picker(path, layer, field="level", level=None, mode=None)
 set_labels(path, layer, field=None, expression=None, enabled=None,
            placement=None, size=None, color=None, halo_color=None,
@@ -265,6 +279,11 @@ writes: `[">=", ["get", "pop"], 100000]`, or several combined with `all` /
 `any`. The data is untouched. Omit `expression` to clear it. An expression that
 is not true/false (`["get", "pop"]`) is refused, because the app would drop it
 on load.
+
+`add_quick_filter` replaces an existing filter only when `overwrite=True` and
+the existing `filter_id` is supplied; omitting `filter_id` generates a new id
+and appends another control even for the same field. If an add reply is lost,
+call `list_quick_filters` before retrying without an id.
 
 `set_floor_picker` links an indoor layer (rooms with a `level` or `ordinal`
 field) to the app's on-map floor picker. `level` picks the floor shown (`"0"`,
@@ -498,8 +517,9 @@ export_html(path, out_path, title="GeoLibre Map", width="100%", height="800px",
 
 - `validate_project` checks JSON object structure, non-empty layer ids and types
   (not full project schema validation), inline GeoJSON FeatureCollection
-  structure and finite WGS84 coordinate values (not polygon closure or
-  topology), `derivedFrom` lineage edges and cycles (it does not inspect SQL
+  structure, coordinate nesting by geometry type, at least two positions per
+  line and four per ring, and finite WGS84 coordinate values (not polygon
+  closure or topology), `derivedFrom` lineage edges and cycles (it does not inspect SQL
   layers' `derivation.upstreamLayerIds`, so a passing result does not guarantee
   the full reactive graph is cycle-free), credential leaks, and (with
   `check_files=True`) local source files within the allowed workspace.
@@ -508,8 +528,8 @@ export_html(path, out_path, title="GeoLibre Map", width="100%", height="800px",
   top-level project field changes) and optionally compares two rendered PNG
   images within `tolerance`. Read-only; never exposes raw credential values.
 - `convert_dataset` converts a local vector file inside the workspace between
-  GeoJSON, NDJSON/GeoJSONL, CSV/TSV, GeoParquet, FlatGeobuf, GeoPackage, and
-  Shapefile. Refuses to overwrite an existing destination without
+  GeoJSON, NDJSON/GeoJSONL, CSV/TSV, GeoParquet, FlatGeobuf, GeoPackage,
+  Shapefile, and KML. Refuses to overwrite an existing destination without
   `overwrite=True`.
 - `inspect_dataset` inspects a local vector or raster file inside the workspace
   and returns bounded metadata (format, feature count, CRS, bounds, geometry
@@ -630,9 +650,9 @@ the user's approval before a destructive one. Each tool is one of four kinds:
   `move_story_chapter`, which set `idempotentHint` to false.
 - **Destructive** tools can delete something, replace stored content,
   overwrite a file, or run plugin code: the `remove_*` tools,
-  `live_remove_layer`, `set_plugin_state`, `set_app_parameters`, every tool
-  that takes `overwrite=True`, `live_set_plugin_active`, and
-  `live_call_plugin_tool`.
+  `live_remove_layer`, `set_plugin_state`, `set_app_parameters`,
+  `set_quick_filters`, `set_layer_derivation`, every tool that takes
+  `overwrite=True`, `live_set_plugin_active`, and `live_call_plugin_tool`.
 
 When an add call times out or its reply is lost, check the current state
 before running it again: `live_list_layers()` for the live map,
@@ -664,7 +684,7 @@ app loads it when the project opens.
   (live map captures), `.png`/`.svg`/`.pdf` (headless renders), `.las`/`.laz`
   (labeled point clouds), and supported vector formats for `convert_dataset`
   (`.geojson`, `.ndjson`, `.geojsonl`, `.csv`, `.tsv`, `.parquet`,
-  `.geoparquet`, `.fgb`, `.gpkg`, `.shp`). A bare `.json` with no name is refused.
+  `.geoparquet`, `.fgb`, `.gpkg`, `.shp`, `.kml`). A bare `.json` with no name is refused.
 - Existing files are never replaced without `overwrite=True`.
 - A tool that edits an existing project first checks the file really is one.
 - Reads are capped at 256 MB per project file.

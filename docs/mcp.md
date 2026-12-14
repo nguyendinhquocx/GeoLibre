@@ -369,7 +369,7 @@ Give it a directory meant for maps, not your home directory.
 | `describe_project` | Summarize the camera, basemap, layers, and map controls. Inlined feature data is reported as a count, never echoed back. |
 | `diff_projects` | Compare two GeoLibre projects structurally (added, removed, and modified layers with feature deltas and top-level field changes) and optionally compare rendered PNGs without exposing credentials. |
 | `inspect_dataset` | Inspect a local vector or raster file inside the workspace and return bounded metadata (schema, geometry types, feature count, CRS, bounds, and sample rows, or raster dimensions, bands, dtypes, nodata, and COG status). |
-| `validate_project` | Validate JSON structure, non-empty layer ids/types, inline GeoJSON finite WGS84 coordinates, `derivedFrom` lineage cycles (not SQL `derivation.upstreamLayerIds`), credentials, and optional workspace-confined local files. |
+| `validate_project` | Validate JSON structure, non-empty layer ids/types, inline GeoJSON coordinate nesting by geometry type (at least two positions per line and four per ring) and finite WGS84 coordinates, `derivedFrom` lineage cycles (not SQL `derivation.upstreamLayerIds`), credentials, and optional workspace-confined local files. |
 | `render_project_image` | Render a project headlessly to PNG, SVG, or GeoPDF (pure Python, returning an inline image block for PNGs; omitting `out_path` uses a temporary file outside the workspace and deletes it after reading). |
 | `get_point_cloud_annotations` | Per point cloud, how many points the app's annotator relabelled into each class and how many points each instance holds, plus the custom classes, 3D vectors and saved 3D boxes (with status and attributes). |
 | `set_point_cloud_classes` | Define the annotator's custom classes (codes 19-255, name, `#rrggbb` color); keeps existing labels and boxes. |
@@ -414,8 +414,11 @@ Give it a directory meant for maps, not your home directory.
 | `set_layer_popup` / `clear_popup` | Choose the fields a click popup shows, their labels and formats, its width and image height, and an optional hover tooltip, or clear the popup configuration back to defaults. |
 | `set_layer_metadata` | Describe a layer for catalogs (title, abstract, keywords, license, attribution, contact, lineage, temporal extent, links): what the app's Metadata dialog edits and exports as a STAC Item. |
 | `classify_layer` | Build a graduated choropleth from a numeric column. |
+| `classify_bivariate_layer` | Build a 3x3 or 4x4 bivariate choropleth from two numeric columns (writes a MapLibre `case` expression and bivariate legend metadata). |
 | `list_layer_properties` | List a layer's feature properties with sample values. |
 | `set_layer_filter` | Hide the features that do not match a boolean MapLibre expression (the saved filter Select by Expression → Filter layer writes); omit the expression to clear it. |
+| `list_quick_filters` / `add_quick_filter` / `set_quick_filters` / `remove_quick_filter` | Author per-layer interactive `quickFilters` controls (`categorical`, `range`, `date`, `text`). |
+| `set_layer_derivation` | Attach, update, or clear a reactive `layer.derivation` spec (`vector-tool`, `sql-query`, or `model-graph`). |
 | `set_floor_picker` | Link a multi-floor layer (indoor rooms with a `level` field) to the app's on-map floor picker and choose the floor shown, or that floor and the ones below it; `field: null` unlinks. |
 | `set_labels` | Label features from a property or a text expression, with size, colors, halo, zoom range, anchor, and the rarer settings under `options`. Settings left out keep their values. |
 
@@ -569,14 +572,15 @@ whichever chapter is there next, and given a layer name while renaming,
 
 - **They delete something:** `remove_layer`, `remove_story_chapter`,
   `remove_bookmark`, `remove_layer_group`, `remove_dashboard_widget`,
-  `remove_model`, `remove_app_parameter`, and `live_remove_layer`.
+  `remove_model`, `remove_app_parameter`, `remove_quick_filter`, and
+  `live_remove_layer`.
 - **They can replace or clear stored content:** `set_plugin_state` (a
   plugin's saved state, such as the point cloud annotator's labels),
-  `set_app_parameters`, `set_point_cloud_classes`, `set_layer_metadata`
-  (`merge=false` replaces the whole block), `prelabel_point_cloud`
-  (`only_unclassified=false` relabels points a user classified), and
-  `add_model` and `add_app_parameter` (`overwrite=true` replaces the entry with
-  that id).
+  `set_app_parameters`, `set_quick_filters`, `set_layer_derivation`,
+  `set_point_cloud_classes`, `set_layer_metadata` (`merge=false` replaces the
+  whole block), `prelabel_point_cloud` (`only_unclassified=false` relabels
+  points a user classified), and `add_model`, `add_app_parameter`, and
+  `add_quick_filter` (`overwrite=true` replaces the entry with that id).
 - **They can overwrite a file:** `create_project`, `convert_dataset`,
   `export_html`, `render_project_image`, `write_labeled_point_cloud`, and
   `live_to_image`. Each replaces an existing file only when called with

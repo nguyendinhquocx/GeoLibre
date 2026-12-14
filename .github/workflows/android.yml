@@ -8,6 +8,21 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      play:
+        description: "Upload the App Bundle to Google Play"
+        type: boolean
+        default: false
+      play_track:
+        description: "Google Play track for the upload"
+        type: choice
+        options: [internal, alpha, beta, production]
+        default: internal
+      play_status:
+        description: "Google Play release: a draft to roll out in Play Console, or completed to roll it out"
+        type: choice
+        options: [draft, completed]
+        default: draft
 
 # Least privilege at the workflow level; the build job below elevates to
 # contents: write only where it needs to attach release assets.
@@ -58,11 +73,34 @@ jobs:
     # assets; workflow_dispatch runs never attach but the grant is harmless.
     permissions:
       contents: write
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Read Android version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r '.version' apps/geolibre-desktop/src-tauri/tauri.conf.json)"
+          version_code="$(jq -r '.bundle.android.versionCode' apps/geolibre-desktop/src-tauri/tauri.android.conf.json)"
+          if [ -n "$TAG" ] && [ "${TAG#v}" != "$version" ]; then
+            echo "::error::Tag $TAG does not match tauri.conf.json version $version."
+            exit 1
+          fi
+          if ! [[ "$version_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid bundle.android.versionCode '$version_code' in tauri.android.conf.json."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
         uses: actions/setup-node@v7

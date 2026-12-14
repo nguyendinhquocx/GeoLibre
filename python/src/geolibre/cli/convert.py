@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import re
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -17,8 +18,13 @@ _WKT_CANDIDATES = ("wkt", "geometry", "geom")
 _INT_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
 _FLOAT_RE = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _POINT_WKT_RE = re.compile(
-    r"^\s*POINT(?:\s+Z|\s+M|\s+ZM)?\s*\(\s*([-+0-9.eE]+)\s+([-+0-9.eE]+)(?:\s+([-+0-9.eE]+))?.*\)\s*$",
+    r"^\s*POINT(?:\s+Z|\s+M|\s+ZM)?\s*\(\s*([-+0-9.eE]+)\s+([-+0-9.eE]+)(?:\s+([-+0-9.eE]+))?(?:\s+([-+0-9.eE]+))?\s*\)\s*$",
     re.IGNORECASE,
+)
+_NON_POINT_WKT_RE = re.compile(
+    r"^\s*(MULTIPOINT|MULTILINESTRING|LINESTRING|MULTIPOLYGON|POLYGON)"
+    r"\s*(?:(?:ZM|Z|M)\s*)?(\(.*\))\s*$",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -67,6 +73,8 @@ def _detect_format(path: Path) -> str:
         return "gpkg"
     if name.endswith(".shp"):
         return "shapefile"
+    if name.endswith(".kml"):
+        return "kml"
     raise ValueError(f"Unsupported geospatial file format: '{path.suffix}'")
 
 
@@ -86,58 +94,127 @@ def _parse_coord_seq(body: str) -> list[list[float]]:
     return coords
 
 
-def _split_top_level_groups(body: str) -> list[str]:
+def _parse_group_list(body: str) -> list[str] | None:
+    """Split a comma-separated list of parenthesized WKT groups.
+
+    Args:
+        body: Text between a geometry's outer parentheses, such as
+            ``"(0 0, 1 1), (2 2, 3 3)"``.
+
+    Returns:
+        The inner text of each top-level group, an empty list when ``body``
+        is empty or whitespace (a valid empty geometry), or ``None`` when the
+        text is malformed (unbalanced parentheses, stray text, a missing or
+        trailing comma).
+    """
     groups: list[str] = []
-    depth = 0
-    start: int | None = None
-    for i, ch in enumerate(body):
-        if ch == "(":
-            if depth == 0:
-                start = i + 1
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0 and start is not None:
-                groups.append(body[start:i])
-                start = None
-    return groups
+    index = 0
+    length = len(body)
+
+    while index < length and body[index].isspace():
+        index += 1
+    if index == length:
+        return []
+
+    while index < length:
+        if body[index] != "(":
+            return None
+        start = index + 1
+        depth = 1
+        index += 1
+        while index < length and depth:
+            if body[index] == "(":
+                depth += 1
+            elif body[index] == ")":
+                depth -= 1
+            index += 1
+        if depth:
+            return None
+        groups.append(body[start : index - 1])
+
+        while index < length and body[index].isspace():
+            index += 1
+        if index == length:
+            return groups
+        if body[index] != ",":
+            return None
+        index += 1
+        while index < length and body[index].isspace():
+            index += 1
+        if index == length:
+            return None
+
+    return None
+
+
+def _has_parens(text: str) -> bool:
+    return "(" in text or ")" in text
 
 
 def _parse_wkt_geometry(wkt: str) -> dict[str, Any] | None:
     m = _POINT_WKT_RE.match(wkt)
     if m:
-        coords = [float(m.group(1)), float(m.group(2))]
-        if m.group(3) is not None:
-            coords.append(float(m.group(3)))
-        if not all(math.isfinite(c) for c in coords):
+        try:
+            ordinates = [float(group) for group in m.groups() if group is not None]
+        except ValueError:
             return None
-        return {"type": "Point", "coordinates": coords}
-    upper = wkt.strip().upper()
-    if "(" not in wkt or ")" not in wkt:
+        coordinates = ordinates[:3]
+        if not all(math.isfinite(coordinate) for coordinate in coordinates):
+            return None
+        return {"type": "Point", "coordinates": coordinates}
+    m = _NON_POINT_WKT_RE.match(wkt)
+    if not m:
         return None
-    inner = wkt[wkt.index("(") + 1 : wkt.rindex(")")]
-    if upper.startswith("MULTIPOINT"):
-        pts = _split_top_level_groups(inner)
-        if pts:
-            coords = [c[0] for grp in pts if (c := _parse_coord_seq(grp))]
-        else:
+    geometry_type, group = m.groups()
+    outer_group = _parse_group_list(group)
+    if outer_group is None or len(outer_group) != 1:
+        return None
+    inner = outer_group[0]
+    geometry_type = geometry_type.upper()
+    if geometry_type == "MULTIPOINT":
+        if not inner.strip():
+            coords = []
+        elif "(" not in inner:
             coords = _parse_coord_seq(inner)
+        else:
+            points = _parse_group_list(inner)
+            if points is None or any(_has_parens(point) for point in points):
+                return None
+            parsed_points = [_parse_coord_seq(point) for point in points]
+            if any(len(point) != 1 for point in parsed_points):
+                return None
+            coords = [point[0] for point in parsed_points]
         return {"type": "MultiPoint", "coordinates": coords}
-    if upper.startswith("MULTILINESTRING"):
+    if geometry_type == "MULTILINESTRING":
+        lines = _parse_group_list(inner)
+        if lines is None or any(_has_parens(line) for line in lines):
+            return None
         return {
             "type": "MultiLineString",
-            "coordinates": [_parse_coord_seq(g) for g in _split_top_level_groups(inner)],
+            "coordinates": [_parse_coord_seq(line) for line in lines],
         }
-    if upper.startswith("LINESTRING"):
+    if geometry_type == "LINESTRING":
+        if _has_parens(inner):
+            return None
+        if not inner.strip():
+            return {"type": "LineString", "coordinates": []}
         return {"type": "LineString", "coordinates": _parse_coord_seq(inner)}
-    if upper.startswith("MULTIPOLYGON"):
-        polys = [
-            [_parse_coord_seq(r) for r in _split_top_level_groups(poly_body)]
-            for poly_body in _split_top_level_groups(inner)
-        ]
+    if geometry_type == "MULTIPOLYGON":
+        polygon_groups = _parse_group_list(inner)
+        if polygon_groups is None:
+            return None
+        polys = []
+        for polygon_group in polygon_groups:
+            rings = _parse_group_list(polygon_group)
+            if rings is None or any(_has_parens(ring) for ring in rings):
+                return None
+            polys.append([_parse_coord_seq(ring) for ring in rings])
         return {"type": "MultiPolygon", "coordinates": polys}
-    if upper.startswith("POLYGON"):
-        rings = [_parse_coord_seq(r) for r in _split_top_level_groups(inner)]
+    if geometry_type == "POLYGON":
+        ring_groups = _parse_group_list(inner)
+        if ring_groups is None or any(_has_parens(ring) for ring in ring_groups):
+            return None
+        rings = [_parse_coord_seq(ring) for ring in ring_groups]
         return {"type": "Polygon", "coordinates": rings}
     return None
 
@@ -212,7 +289,13 @@ def _read_tabular_geojson(
             geom: dict[str, Any] | None = None
             raw_wkt = (row.get(wkt_col) or "").strip() if wkt_col else ""
             if wkt_col and raw_wkt:
-                geom = _parse_wkt_geometry(raw_wkt)
+                try:
+                    geom = _parse_wkt_geometry(raw_wkt)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Unsupported or invalid WKT geometry at row {row_idx} "
+                        f"in {path.name}: {row[wkt_col]!r} ({exc})"
+                    ) from exc
                 if geom is None:
                     raise ValueError(
                         f"Unsupported or invalid WKT geometry at row {row_idx} "
@@ -261,20 +344,15 @@ def _write_tabular_geojson(fc: dict[str, Any], path: Path, *, delimiter: str) ->
                 seen.add(k)
                 prop_keys.append(k)
     seen_lower = {k.lower() for k in seen}
-    needs_wkt = any(
-        isinstance(feat.get("geometry"), dict) and feat["geometry"].get("type") != "Point"
-        for feat in features
-    )
-    if needs_wkt and "wkt" in seen_lower:
+    if "wkt" in seen_lower:
         raise ValueError(
-            "Cannot write non-point geometries to tabular WKT: feature properties "
-            "already contain a 'wkt' column."
+            "Cannot write tabular output: feature properties already contain a 'wkt' "
+            "column, which is reserved for the geometry. Rename the 'wkt' property and retry."
         )
     headers = list(prop_keys)
     if "lon" not in seen_lower and "lat" not in seen_lower:
         headers.extend(["lon", "lat"])
-    if "wkt" not in seen_lower:
-        headers.append("wkt")
+    headers.append("wkt")
 
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=headers, delimiter=delimiter)
@@ -287,8 +365,7 @@ def _write_tabular_geojson(fc: dict[str, Any], path: Path, *, delimiter: str) ->
                 if len(coords) >= 2 and "lon" not in seen_lower and "lat" not in seen_lower:
                     row["lon"] = coords[0]
                     row["lat"] = coords[1]
-            if "wkt" not in seen_lower:
-                row["wkt"] = _geometry_to_wkt(geom) if geom is not None else ""
+            row["wkt"] = _geometry_to_wkt(geom) if geom is not None else ""
             writer.writerow(row)
 
 
@@ -348,13 +425,47 @@ def _read_feature_collection(
         from .._datasets import safe_gdal_env
 
         with safe_gdal_env():
+            pyogrio = _require_pyogrio_for_kml() if fmt == "kml" else None
+            if pyogrio is not None and not layer_name:
+                layers = [str(row[0]) for row in pyogrio.list_layers(input_path)]
+                if len(layers) > 1:
+                    raise ValueError(
+                        f"KML contains multiple layers: {', '.join(layers)}. "
+                        "Select one with --layer."
+                    )
             if layer_name:
-                gdf = gpd.read_file(input_path, layer=layer_name)
+                gdf = gpd.read_file(
+                    input_path,
+                    layer=layer_name,
+                    **({"engine": "pyogrio"} if fmt == "kml" else {}),
+                )
             else:
-                gdf = gpd.read_file(input_path)
+                gdf = gpd.read_file(
+                    input_path,
+                    **({"engine": "pyogrio"} if fmt == "kml" else {}),
+                )
     if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
         gdf = gdf.to_crs(epsg=4326)
     return json.loads(gdf.to_json())
+
+
+def _require_pyogrio_for_kml() -> Any:
+    """Import pyogrio, which the KML read and write paths need.
+
+    Returns:
+        The imported ``pyogrio`` module.
+
+    Raises:
+        RuntimeError: If pyogrio is not installed.
+    """
+    try:
+        import pyogrio  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError(
+            "Reading or writing KML files requires pyogrio from the optional vector extra: "
+            "pip install 'geolibre[vector]'"
+        ) from exc
+    return pyogrio
 
 
 def convert_dataset(
@@ -404,6 +515,29 @@ def convert_dataset(
             gdf.to_file(output_path, driver="GPKG", layer=layer_name or output_path.stem)
         elif out_fmt == "shapefile":
             gdf.to_file(output_path)
+        elif out_fmt == "kml":
+            from pandas.api.types import is_bool_dtype, is_integer_dtype
+
+            for column in gdf.columns:
+                values = gdf[column]
+                if is_integer_dtype(values.dtype) and not is_bool_dtype(values.dtype):
+                    in_int32_range = values.dropna().between(-(2**31), 2**31 - 1).all()
+                    if not values.isna().any() and in_int32_range:
+                        gdf[column] = values.astype("int32")
+            _require_pyogrio_for_kml()
+            # GDAL's KML driver will not replace an existing file, so write a
+            # sibling temp file and swap it in only once the write succeeds.
+            tmp_output = output_path.with_name(f".{output_path.stem}.{uuid.uuid4().hex}.kml")
+            try:
+                gdf.to_file(
+                    tmp_output,
+                    driver="KML",
+                    layer=layer_name or output_path.stem,
+                    engine="pyogrio",
+                )
+                tmp_output.replace(output_path)
+            finally:
+                tmp_output.unlink(missing_ok=True)
 
     return ConvertReport(
         input_path=str(input_path),

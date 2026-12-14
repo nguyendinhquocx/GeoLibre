@@ -285,11 +285,36 @@ export {
   type StreamingTransportAdapters,
 } from "./streaming-controller";
 export {
+  createCachedCogRangeClient,
+  getByteRangeCache,
+  hasSensitiveAuthHeaders,
+  MAX_CACHED_BYTE_RANGE_BYTES,
+  parseHttpByteRangeHeader,
+  setByteRangeCache,
+  type ByteRangeCache,
+  type ByteRangeCacheEntry,
+  type ByteRangeCacheMeta,
+  type CogClientResponseLike,
+  type CogRangeClientLike,
+} from "./range-cache";
+export {
   buildGeoArrowBinaryData,
   buildGeoArrowDeckLayerDescriptor,
+  buildGeoArrowDeckOptionsFromLayer,
+  canRenderLayerWithGeoArrowDeck,
   evaluateGeoArrowBrushMask,
+  getGeoArrowDeckOverlayHost,
+  onGeoArrowDeckOverlayHostChange,
   parseCssColorRgba,
+  releaseSharedGeoArrowDeckLayers,
+  resolveGeoArrowPickedFeature,
+  setGeoArrowDeckOverlayHost,
+  syncSharedGeoArrowDeckLayers,
+  triangulatePolygonRingsInto,
   type DeckBinaryAttribute,
+  type DeckBinaryLinesSection,
+  type DeckBinaryPointsSection,
+  type DeckBinaryPolygonsSection,
   type GeoArrowBinaryData,
   type GeoArrowBinaryPaths,
   type GeoArrowBinaryPoints,
@@ -297,6 +322,7 @@ export {
   type GeoArrowBrushPredicate,
   type GeoArrowDeckLayerDescriptor,
   type GeoArrowDeckOptions,
+  type GeoArrowDeckOverlayHost,
   type RgbaTuple,
 } from "./geoarrow-deck-layer";
 export {
@@ -315,3 +341,25 @@ export {
   type RasterShaderSpec,
   type SpectralIndexPreset,
 } from "./raster-shader-pipeline";
+export {
+  disposeSharedRasterShaderHost,
+  getSharedRasterShaderHost,
+  packBandsToRgbaSlices,
+  RasterShaderRuntimeHost,
+  type RasterShaderHostCacheStats,
+  type RasterShaderHostOptions,
+  type RasterShaderRenderResult,
+  type WebGl2ContextLike,
+  type WebGpuBufferLike,
+  type WebGpuCommandEncoderLike,
+  type WebGpuDeviceLike,
+  type WebGpuRenderPassEncoderLike,
+  type WebGpuTextureLike,
+} from "./raster-shader-host";
+export {
+  isValidPersistedShaderSpec,
+  referencedBandsForShaderSpec,
+  renderCogTileWithShader,
+  resolveCogShaderSpec,
+  unpackRgbaTileToBands,
+} from "./cog-imagery";

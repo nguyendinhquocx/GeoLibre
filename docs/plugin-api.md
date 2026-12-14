@@ -255,7 +255,11 @@ export interface GeoLibreAppAPI {
   // Layers-panel groups (folders). See "Layer groups" below.
   addLayerGroup?: (name?: string, layerIds?: string[]) => string;
   listLayerGroups?: () => GeoLibreLayerGroupSummary[];
-  moveLayersToGroup?: (layerIds: string[], groupId: string | null) => void;
+  moveLayersToGroup?: (
+    layerIds: string[],
+    groupId: string | null,
+    beforeLayerId?: string
+  ) => void;
   moveLayerGroupToGroup?: (id: string, parentId: string | null) => void;
   removeLayerGroup?: (id: string) => void;
   // Time Slider adapters (see "Driving a layer's own time dimension" below).
@@ -955,6 +959,9 @@ const basins = app.addLayerGroup?.("Basins", [catchmentLayerId]) ?? null;
 
 // Append to a folder you created earlier rather than creating a second one
 // with the same name. A null group id lifts the layers back to the root.
+// Pass `beforeLayerId` (an id from `getLayers()`, bottom-first) to place the
+// moved layers beneath that layer; when anchoring to another group, pass its
+// bottom-most member so group contiguity preserves the placement.
 app.moveLayersToGroup?.([outletLayerId], basins);
 
 // Nest a folder inside another one. A null parent lifts it back to the root.
@@ -2707,7 +2714,7 @@ Declare `runtime` (`"iframe"` or `"worker"`) and a `permissions` object in
   "name": "Community Weather",
   "version": "1.0.0",
   "entry": "index.js",
-  "runtime": "iframe",
+  "runtime": "worker",
   "permissions": {
     "capabilities": ["mapRead", "layersWrite", "ui", "network", "storage"],
     "allowedHosts": ["api.open-meteo.com"],
@@ -2716,15 +2723,17 @@ Declare `runtime` (`"iframe"` or `"worker"`) and a `permissions` object in
 }
 ```
 
-- `runtime`: `"iframe"` (default whenever `permissions` is declared; executes
-  in a `<iframe sandbox="allow-scripts">` srcdoc loading a `blob:` bootstrap
-  script under `script-src blob:; connect-src 'none'` CSP for strict network
-  and origin isolation). Untrusted manifests declaring `"worker"` are coerced
-  to `"iframe"` isolation rather than spawning same-origin `blob:` Web Workers.
-  Legacy `"host"` cannot be combined with `permissions` (legacy manifests
-  without `runtime` or `permissions` continue to run in `"host"` mode for
-  backward compatibility). Sandboxed plugins use classic `.js` entries and
-  cannot inject host-document CSS.
+- `runtime`: `"worker"` (default whenever `permissions` is declared; executes
+  off the main thread in an opaque-origin `blob:` Web Worker spawned inside a
+  `<iframe sandbox="allow-scripts">` launcher under
+  `script-src blob:; worker-src blob:; connect-src 'none'` CSP and bridged to
+  the host via a transferred `MessageChannel` port) or `"iframe"` (runs the
+  bootstrap script directly inside `<iframe sandbox="allow-scripts">` under
+  `script-src blob:; connect-src 'none'` CSP). Legacy `"host"` cannot be
+  combined with `permissions` (legacy manifests without `runtime` or
+  `permissions` continue to run in `"host"` mode for backward compatibility).
+  Sandboxed plugins use classic `.js` entries and cannot inject host-document
+  CSS.
 - `permissions.capabilities`: explicit allowlist of sandbox RPC capabilities:
   `mapRead`, `mapWrite`, `layersRead`, `layersWrite` (removals are scoped to
   layers created by the plugin), `ui` (declarative JSON UI trees only, no raw

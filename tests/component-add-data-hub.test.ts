@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen, useAppStore, waitFor, within } from "./helpers/dom";
+import type { MapEngine } from "@geolibre/map";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { createElement } from "react";
+import { createElement, createRef } from "react";
 import en from "../apps/geolibre-desktop/src/i18n/locales/en.json";
 import { clearNotifications, useNotificationStore } from "../apps/geolibre-desktop/src/lib/notify";
+import type { OpenAddDataDetail } from "../apps/geolibre-desktop/src/components/layout/add-data/open-add-data";
 import type { AddLayerHandlers } from "../apps/geolibre-desktop/src/components/layout/toolbar/constants";
 
 const { AddDataHubDialog } =
@@ -88,7 +90,7 @@ describe("AddDataHubDialog", () => {
     assert.equal(openButton().disabled, false);
   });
 
-  it("says where to put a token it leaves out of an ArcGIS URL", () => {
+  it("says where a token it takes out of an ArcGIS URL goes", () => {
     renderHub();
     const layer = "https://gis.example.gov/server/rest/services/Roads/FeatureServer/0";
     openHub(`${layer}?token=abc`);
@@ -98,11 +100,111 @@ describe("AddDataHubDialog", () => {
     assert.equal(screen.queryByText(en.addDataHub.notice.arcgisToken), null);
   });
 
+  it("hands the ArcGIS form the service or layer root and the token it took out of the URL", () => {
+    const forms: unknown[] = [];
+    const onOpenAddData = (event: Event) => {
+      const { kind, url, token } = (event as CustomEvent<OpenAddDataDetail>).detail;
+      forms.push({ kind, url, token });
+    };
+    window.addEventListener(OPEN_ADD_DATA_EVENT, onOpenAddData);
+    try {
+      renderHub();
+      const base = "https://gis.example.gov/server/rest/services";
+      openHub(`${base}/Roads/FeatureServer/0?token=abc`);
+      fireEvent.click(openButton());
+      openHub(`${base}/Parcels/MapServer/export?bbox=0,0,1,1&token=abc`);
+      fireEvent.click(openButton());
+      // Enter opens the detected source too.
+      openHub(`${base}/Parcels/MapServer/export?bbox=0,0,1,1&token=abc`);
+      fireEvent.keyDown(
+        screen.getByRole("textbox", { name: en.addDataHub.searchOrPastePlaceholder }),
+        { key: "Enter" },
+      );
+      openHub(`${base}/Parcels/MapServer?f=pjson`);
+      fireEvent.click(openButton());
+      assert.deepEqual(forms, [
+        { kind: "arcgis", url: `${base}/Roads/FeatureServer/0`, token: "abc" },
+        { kind: "arcgis", url: `${base}/Parcels/MapServer`, token: "abc" },
+        { kind: "arcgis", url: `${base}/Parcels/MapServer`, token: "abc" },
+        { kind: "arcgis", url: `${base}/Parcels/MapServer`, token: undefined },
+      ]);
+    } finally {
+      window.removeEventListener(OPEN_ADD_DATA_EVENT, onOpenAddData);
+    }
+  });
+
+  it("opens the Add ArcGIS layer dialog with that token filled in under Authentication, and clears it when reopened from the menu", async () => {
+    const { AddDataDialog } =
+      await import("../apps/geolibre-desktop/src/components/layout/AddDataDialog");
+    const { useAddDataDialogState } =
+      await import("../apps/geolibre-desktop/src/hooks/toolbar/useAddDataDialogState");
+    // The dialog as the toolbar mounts it, and the hook call the Add Data menu
+    // makes to open it (the menu's own wiring is not exercised here).
+    let openFromMenu: ReturnType<typeof useAddDataDialogState>["openAddDataKind"] = () => {};
+    function ToolbarAddDataDialog() {
+      const { openAddDataKind, dialogProps } = useAddDataDialogState(false);
+      openFromMenu = openAddDataKind;
+      return createElement(AddDataDialog, {
+        ...dialogProps,
+        mapControllerRef: createRef<MapEngine>(),
+      });
+    }
+    render(createElement(ToolbarAddDataDialog));
+    renderHub();
+    const base = "https://gis.example.gov/server/rest/services";
+    /** Read the open ArcGIS form, then close it. */
+    const readArcgisForm = () => {
+      const dialog = screen.getByRole("dialog", { name: en.addData.kind.arcgis.label });
+      const field = (label: string) =>
+        within(dialog).queryByLabelText<HTMLInputElement | HTMLSelectElement>(label)?.value;
+      const form = {
+        url: field(en.addData.common.serviceUrl),
+        layerType: field(en.addData.common.layerType),
+        authentication: field(en.addData.arcgis.authentication),
+        token: field(en.addData.arcgis.accessToken),
+      };
+      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      return form;
+    };
+    /** Paste `url` into the hub, open the detected source, and read the form. */
+    const openArcgisForm = (url: string) => {
+      openHub(url);
+      fireEvent.click(openButton());
+      return readArcgisForm();
+    };
+    assert.deepEqual(openArcgisForm(`${base}/Roads/FeatureServer/0?token=abc`), {
+      url: `${base}/Roads/FeatureServer/0`,
+      layerType: "feature",
+      authentication: "token",
+      token: "abc",
+    });
+    assert.deepEqual(openArcgisForm(`${base}/Parcels/MapServer/export?bbox=0,0,1,1&token=abc`), {
+      url: `${base}/Parcels/MapServer`,
+      layerType: "map-service",
+      authentication: "token",
+      token: "abc",
+    });
+    // The URL and token don't outlast the dialog they were handed to.
+    act(() => openFromMenu("arcgis"));
+    assert.deepEqual(readArcgisForm(), {
+      url: "",
+      layerType: "feature",
+      authentication: "none",
+      token: undefined,
+    });
+    assert.deepEqual(openArcgisForm(`${base}/Parcels/MapServer?f=pjson`), {
+      url: `${base}/Parcels/MapServer`,
+      layerType: "map-service",
+      authentication: "none",
+      token: undefined,
+    });
+  });
+
   it("hands the other choices the URL as pasted, token included", () => {
     const forms: unknown[] = [];
     const onOpenAddData = (event: Event) => {
-      const { kind, url } = (event as CustomEvent<{ kind: string; url?: string }>).detail;
-      forms.push({ kind, url });
+      const { kind, url, token } = (event as CustomEvent<OpenAddDataDetail>).detail;
+      forms.push({ kind, url, token });
     };
     window.addEventListener(OPEN_ADD_DATA_EVENT, onOpenAddData);
     try {
@@ -115,26 +217,28 @@ describe("AddDataHubDialog", () => {
       const alternatives = screen.getByText(en.addDataHub.orOpenAs).parentElement;
       assert.ok(alternatives);
       fireEvent.click(within(alternatives).getByRole("button", { name: en.toolbar.layerType.wms }));
+      // The WMS form keeps the token in its URL, so the event carries none.
       assert.deepEqual(forms, [
-        { kind: "arcgis", url: "https://api.example.com/rest/services/orders" },
-        { kind: "wms", url: pasted },
+        { kind: "arcgis", url: "https://api.example.com/rest/services/orders", token: "abc" },
+        { kind: "wms", url: pasted, token: undefined },
       ]);
     } finally {
       window.removeEventListener(OPEN_ADD_DATA_EVENT, onOpenAddData);
     }
   });
 
-  it("says a classic NetCDF-3 file has to be opened from a local copy, and offers WMS", () => {
+  it("auto-detects a .nc URL as NetCDF, and offers WMS", () => {
     renderHub();
     openHub("https://data.example.com/sst.nc");
-    assert.ok(screen.getByText(en.addDataHub.notice.netcdfClassic));
+    // The panel reads a classic NetCDF-3 file by URL too, so a `.nc` file is no
+    // longer only a suggestion.
+    assert.ok(screen.getByText(en.addDataHub.confidence.high));
+    assert.equal(screen.queryByText(en.addDataHub.confidence.medium), null);
     // A THREDDS server's WMS endpoint ends in the file's name too.
     const alternatives = screen.getByText(en.addDataHub.orOpenAs).parentElement;
     assert.ok(alternatives);
     const wms = within(alternatives).getByRole("button", { name: en.toolbar.layerType.wms });
     assert.equal((wms as HTMLButtonElement).disabled, false);
-    openHub("https://data.example.com/merra2.nc4");
-    assert.equal(screen.queryByText(en.addDataHub.notice.netcdfClassic), null);
   });
 
   it("hides a URL's credentials in the copy toast and says they were copied, and warns when a manual copy shows them", async () => {

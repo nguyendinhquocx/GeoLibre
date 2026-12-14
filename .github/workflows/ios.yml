@@ -24,6 +24,14 @@ on:
           - app-store-connect # TestFlight / App Store upload
           - release-testing # ad-hoc: registered UDIDs only
           - debugging # development devices
+      app_store:
+        description: "Upload the iOS build to App Store Connect / TestFlight"
+        type: boolean
+        default: false
+      submit_for_review:
+        description: "Upload and submit the build for App Store review (auto-release after approval)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,6 +64,11 @@ jobs:
     runs-on: macos-15
     permissions:
       contents: write
+    outputs:
+      signed: ${{ steps.signing.outputs.present }}
+      version: ${{ steps.stamp.outputs.short_version }}
+      build_number: ${{ steps.stamp.outputs.build_number }}
+      export_method: ${{ steps.export.outputs.export_method }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -265,7 +278,10 @@ jobs:
         run: npx tauri ios build --no-sign
 
       - name: Stamp a unique build number
+        id: stamp
         if: steps.signing.outputs.present == 'true'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         # App Store Connect permanently consumes a CFBundleVersion per marketing
         # version, so every upload needs a new one. CFBundleVersion here would
         # otherwise be the tauri.conf.json version (2.4.0) on every run, and the
@@ -324,13 +340,20 @@ jobs:
             "$archive/Info.plist" 2>/dev/null || true
 
           short="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+          if [ -n "$TAG" ] && [ "${TAG#v}" != "$short" ]; then
+            echo "::error::Tag $TAG does not match CFBundleShortVersionString $short."
+            exit 1
+          fi
           echo "::notice::Version $short, build $build"
           # Handed to the verify step so it asserts against what was actually
           # stamped rather than recomputing it and agreeing with itself.
           echo "IOS_BUILD_NUMBER=$build" >> "$GITHUB_ENV"
           echo "IOS_SHORT_VERSION=$short" >> "$GITHUB_ENV"
+          echo "build_number=$build" >> "$GITHUB_OUTPUT"
+          echo "short_version=$short" >> "$GITHUB_OUTPUT"
 
       - name: Export signed IPA
+        id: export
         if: steps.signing.outputs.present == 'true'
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -339,6 +362,7 @@ jobs:
           EXPORT_METHOD: ${{ github.event.inputs.export_method || 'app-store-connect' }}
         run: |
           set -euo pipefail
+          echo "export_method=$EXPORT_METHOD" >> "$GITHUB_OUTPUT"
           gen="apps/geolibre-desktop/src-tauri/gen/apple"
 
           archive="$(find "$gen/build" -maxdepth 1 -name '*.xcarchive' | head -1)"
