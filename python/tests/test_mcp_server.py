@@ -29,6 +29,7 @@ from mcp.server.mcpserver.exceptions import ResourceError, ToolError  # noqa: E4
 from mcp.types import ToolAnnotations  # noqa: E402
 
 import geolibre.mcp.server as server_module  # noqa: E402 - after the skip guard
+from geolibre.cli.render import encode_png  # noqa: E402 - after the skip guard
 from geolibre.mcp.server import (  # noqa: E402 - after the skip guard
     _reports_its_errors,
     build_server,
@@ -1640,6 +1641,81 @@ def test_diff_projects_reports_structural_changes_and_enforces_workspace(server,
     )
 
 
+def test_diff_projects_channel_threshold_controls_visual_diff(server, tmp_path):
+    call(server, "create_project", path="before.geolibre.json", name="Same")
+    call(server, "create_project", path="after.geolibre.json", name="Same")
+    (tmp_path / "before.png").write_bytes(encode_png(1, 1, b"\x0a\x14\x1e\xff"))
+    (tmp_path / "after.png").write_bytes(encode_png(1, 1, b"\x0c\x14\x1e\xff"))
+    arguments = {
+        "before_path": "before.geolibre.json",
+        "after_path": "after.geolibre.json",
+        "image_before": "before.png",
+        "image_after": "after.png",
+    }
+
+    default = call(server, "diff_projects", **arguments)
+    assert default["visual"]["changed_pixels"] == 0
+    assert default["visual"]["channel_threshold"] == 2
+
+    strict = call(server, "diff_projects", **arguments, channel_threshold=1)
+    assert strict["visual"]["changed_pixels"] == 1
+    assert strict["visual"]["channel_threshold"] == 1
+    assert strict["passed"] is False
+
+    identical = call(
+        server,
+        "diff_projects",
+        **{**arguments, "image_after": "before.png"},
+        channel_threshold=0,
+    )
+    assert identical["visual"]["changed_pixels"] == 0
+    assert identical["visual"]["channel_threshold"] == 0
+    assert identical["passed"] is True
+
+
+def test_diff_projects_mcp_default_matches_cli_default(server):
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    schema = tools["diff_projects"].model_dump(by_alias=True)["inputSchema"]
+
+    assert schema["properties"]["channel_threshold"]["default"] == (
+        server_module._cli_diff.DEFAULT_CHANNEL_THRESHOLD
+    )
+
+
+@pytest.mark.parametrize("value", [2.5, -1, 256])
+def test_diff_projects_rejects_invalid_channel_threshold_before_reading(server, value):
+    error = call_error(
+        server,
+        "diff_projects",
+        before_path="missing-before.geolibre.json",
+        after_path="missing-after.geolibre.json",
+        channel_threshold=value,
+    )
+    assert "channel_threshold" in error
+    if isinstance(value, int):
+        assert "0 and 255" in error
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, 1), ("2", 2)])
+def test_diff_projects_uses_mcp_integer_coercion(server, tmp_path, value, expected):
+    call(server, "create_project", path="before.geolibre.json", name="Same")
+    call(server, "create_project", path="after.geolibre.json", name="Same")
+    (tmp_path / "before.png").write_bytes(encode_png(1, 1, b"\x0a\x14\x1e\xff"))
+    (tmp_path / "after.png").write_bytes(encode_png(1, 1, b"\x0c\x14\x1e\xff"))
+
+    result = call(
+        server,
+        "diff_projects",
+        before_path="before.geolibre.json",
+        after_path="after.geolibre.json",
+        image_before="before.png",
+        image_after="after.png",
+        channel_threshold=value,
+    )
+
+    assert result["visual"]["channel_threshold"] == expected
+
+
 def test_convert_dataset_converts_formats_and_enforces_overwrite_and_workspace(server, tmp_path):
     csv_file = tmp_path / "cities.csv"
     csv_file.write_text(
@@ -1789,6 +1865,26 @@ def test_inspect_dataset_vector_field_bounds_crs_and_confinement(server, tmp_pat
     assert "outside this server's workspace" in call_error(
         server, "inspect_dataset", path="/etc/hosts"
     )
+
+
+def test_inspect_dataset_accepts_bom_ndjson(server, tmp_path):
+    feature = {
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [9, 10]},
+        "properties": {"name": "five"},
+    }
+    ndjson_file = tmp_path / "point.ndjson"
+    ndjson_file.write_text(json.dumps(feature) + "\n", encoding="utf-8-sig")
+
+    info = call(server, "inspect_dataset", path="point.ndjson")
+
+    assert info["kind"] == "vector"
+    assert info["format"] == "ndjson"
+    assert info["featureCount"] == 1
+    assert info["crs"] == "EPSG:4326"
+    assert info["geometryTypes"] == ["Point"]
+    assert info["fields"] == [{"name": "name", "type": "string"}]
+    assert info["sampleProperties"] == [{"name": "five"}]
 
 
 def test_inspect_dataset_raster(server, tmp_path):

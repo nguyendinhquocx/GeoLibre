@@ -113,7 +113,7 @@ method after a bump.
 
 ### `maplibre-gl`
 
-MapLibre is pinned to an exact version (6.21.0, style spec 27.1.0, both also
+MapLibre is pinned to an exact version (6.22.0, style spec 27.2.0, both also
 in the root `overrides`). Dependabot does not move the overrides, so a bump PR
 that leaves them behind nests a second `maplibre-gl` and fails the build with
 `... is not assignable to parameter of type 'IControl'`; move all of them
@@ -147,8 +147,9 @@ together.
   it fails once extrusions can composite and the caveat can be lifted.
 - **Print-capture pole visibility** uses public projection/unprojection in
   production. `tests/print-visible-poles.test.ts` also exercises the installed
-  package's private camera modules (`src/camera/*`: a globe camera view state,
-  `projectCamera`, `getCameraMath`) with a pitched southern camera that sees
+  package's private camera modules (a globe camera view state from
+  `src/store/camera_view_state.ts`, `projectCamera` and `getCameraMath` from
+  `src/camera/*`) with a pitched southern camera that sees
   only the North Pole. Keep this test aligned with the installed engine on
   upgrades. A pole projected inside the viewport can still be occluded;
   capture metadata requires an unprojection round trip and records image pixels
@@ -225,8 +226,8 @@ together.
 
 ### `mapbox-gl`
 
-Mapbox is pinned to an exact version (3.36.1, checked against Mapbox Standard
-with a valid access token). Keep the npm version, CDN version, and integrity
+Mapbox is pinned to an exact version (3.37.0; the last version checked against
+Mapbox Standard with a valid access token was 3.36.1). Keep the npm version, CDN version, and integrity
 hashes together, and repeat the `e2e/mapbox-*.spec.ts` run with `MAPBOX_TOKEN`
 set before taking the next upgrade.
 
@@ -786,6 +787,26 @@ also jumps the map to the minimum zoom before adding, which covers the common
 case). `tests/upstream-contracts.test.ts` checks the field and its use; on a
 bump, check whether the Zarr control now forwards `minzoom` so the write can go.
 
+### `@carbonplan/zarr-layer` — private coordinate cache, held at 0.12.1
+
+The Zarr Time Slider binding needs the time coordinate values. zarr-layer
+keeps the ones it loaded in a private cache: on the layer as `dimensionValues`
+up to 0.12, filled as the layer loads, and from 0.13 on its private
+`regionRenderer`, filled only for selectors that name a value (#4100).
+`readZarrDimensionValues` in `packages/plugins/src/plugins/components/zarr.ts`
+reads either through a structural cast and, once `regionRenderer` exists with
+nothing cached, reads the coordinates through the store the renderer opened.
+`tests/zarr-time-axis.test.ts` checks the installed package still has one of
+the two fields.
+
+The package is held at 0.12.1 because 0.13 also changed selectors: a bare
+number is now a coordinate value and throws when no coordinate matches, where
+0.12 fell back to reading it as an index. The Time Slider steps a layer with
+`{ time: <index> }`, and saved projects, samples and the Python API use bare
+numbers too, so on 0.13 stepping the slider blanks the layer. Taking 0.13 means
+choosing what a bare number means and passing `{ selected: n, type: "index" }`
+where GeoLibre means an index.
+
 ### `zarr-cesium` (`packages/map/package.json`) — private internals
 
 `packages/map/src/cesium-zarr-imagery.ts` draws Zarr layers on the globe and
@@ -929,6 +950,22 @@ conversion). If upstream raises or lowers the ceiling, the notice fires for the
 wrong rasters; nothing errors. `tests/upstream-contracts.test.ts` checks the
 installed `cog-tiler.js` for the constant. When it fails, update the copy and
 re-check that a raster just over the new ceiling still stays blank zoomed out.
+
+### EPSG axis order (`packages/map/src/epsg-north-first.ts`)
+
+`resolveEpsgProjection` reports `northFirst` (a northing or a latitude first)
+for WMS 1.3.0 bounding boxes and GML URN positions. `geotiff-geokeys-to-proj4`
+carried that as `+axis=ne` until 2026.12.12 dropped it (#4099), so the order now
+comes from a generated list of north-first EPSG codes.
+`scripts/gen-epsg-north-first.mjs` builds it from PROJ's database through the
+pinned `terrio-crs` package. It reads each CRS's WKT, which keeps EPSG's axis
+order, and takes the first axis of the CRS itself (a compound CRS's horizontal
+part), by name: UPS North's northing comes first but points south. PROJJSON is
+not used, because it writes some polar grids east first and has nothing for
+dynamic CRSs. The script prints any code whose WKT has no axes. Regenerate the
+list when you bump `terrio-crs`; `tests/epsg-north-first.test.ts` runs
+`--check`, so a stale list fails there. A `+axis=ne` in the tables still counts,
+if upstream restores it.
 
 ### Datum shifts (`geotiff-geokeys-to-proj4`, `cog-tiler-wasm`, `maplibre-gl-raster`)
 
@@ -1315,17 +1352,13 @@ and the document records that version. `--source <file>` reads another
 `crs.json`.
 
 - **Refresh it** by bumping `terrio-crs` in the root `package.json`, running
-  `npm install` and `node scripts/gen-crs-registry.mjs`, then committing the
+  `npm install`, `node scripts/gen-crs-registry.mjs` and
+  `node scripts/gen-epsg-north-first.mjs`, then committing the
   JSON. `--check` exits 1 when the committed JSON differs from a fresh build.
 - **What it keeps:** active (not deprecated) geographic 2D and projected
   systems of EPSG and ESRI. A system the package does not list is not in the
   explorer (for example ESRI:54099, Spilhaus, is absent from `terrio-crs`
-  0.3.2).
-- **Known data error:** `terrio-crs` 0.3.2 gives ESRI:102404 (UTM zone 4N, CORS96)
-  the area of use of zone 3N, so the "covers this point" filter misses it in
-  162°W-156°W ([opengeos/terrio#1593](https://github.com/opengeos/terrio/issues/1593)).
-  The file is not patched by hand: bump the package when that is fixed and
-  remove this note.
+  0.3.3).
 - **`tests/crs-registry.test.ts`** pins a few well-known systems and the
   invariants the explorer relies on (unique ids, sane boxes, a method for every
   projected EPSG system), so a refresh that breaks one fails there.

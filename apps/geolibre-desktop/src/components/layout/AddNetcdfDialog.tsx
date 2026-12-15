@@ -19,7 +19,8 @@ import {
   type LocalNetcdfGrid,
   type LocalNetcdfProfile,
 } from "@geolibre/plugins";
-import { useAppStore } from "@geolibre/core";
+import { MERCATOR_ROWS_METADATA_KEY, useAppStore } from "@geolibre/core";
+import { resolveMapCrs } from "@geolibre/map";
 import {
   Button,
   ColorRampSelect,
@@ -147,6 +148,20 @@ function datasetGrid(
     : dataset.file.readGrid(variable, selector);
 }
 
+/**
+ * Whether a slice's image rows must follow Web Mercator on the map it is added to.
+ *
+ * A map stretches an image evenly in its own CRS. Web Mercator rows suit any
+ * Mercator CRS, and rows evenly spaced in latitude a plate carrée map. In other
+ * CRSs neither is exact, so a slice there is only roughly placed.
+ */
+async function needsMercatorRows(appApi: GeoLibreAppAPI): Promise<boolean> {
+  const mapCrs = appApi.getMapCrs?.();
+  if (!mapCrs) return true;
+  const crs = await resolveMapCrs(mapCrs.id);
+  return /\+proj=merc\b/.test(crs?.definition ?? "");
+}
+
 /** The readers, file picker and layer helper the dialog drives; tests substitute their own. */
 export interface AddNetcdfServices {
   addCloudNetcdfLayer: typeof addCloudNetcdfLayer;
@@ -190,7 +205,7 @@ export function AddNetcdfDialog({
   onOpenChange,
   services = DEFAULT_NETCDF_SERVICES,
 }: AddNetcdfDialogProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const addImageOverlayLayer = useAppStore((state) => state.addImageOverlayLayer);
   // The same catalogue the Style panel's Raster symbology offers, so the choice
   // made here and the choice made after the fact are drawn from one list.
@@ -403,8 +418,29 @@ export function AddNetcdfDialog({
         pendingOpenRef.current = pendingOpen;
         let remote: RemoteNetcdfFile;
         try {
+          // A classic file downloads whole before its metadata can be read, so
+          // show how much has arrived rather than one still status line.
+          const megabytes = new Intl.NumberFormat(i18n.resolvedLanguage, {
+            minimumFractionDigits: 1,
+            maximumFractionDigits: 1,
+          });
+          // Decimal megabytes, as file managers and servers report sizes.
+          const inMegabytes = (bytes: number) => megabytes.format(bytes / 1_000_000);
           remote = await services.openRemoteNetcdfFile(target, {
             signal: pendingOpen.signal,
+            onProgress: (received, total) => {
+              if (gen !== opGen.current) return;
+              setStatus(
+                total === null
+                  ? t("addData.netcdf.downloadingRemoteUnknownSize", {
+                      received: inMegabytes(received),
+                    })
+                  : t("addData.netcdf.downloadingRemote", {
+                      received: inMegabytes(received),
+                      size: inMegabytes(total),
+                    }),
+              );
+            },
           });
         } finally {
           // Settled either way; a later open may already have replaced it.
@@ -533,6 +569,7 @@ export function AddNetcdfDialog({
               datasetGrid(dataset, variable, { ...selector, [rgbAxis.name]: index }),
             ),
           );
+          const mercatorRows = await needsMercatorRows(appApi);
           // Closed or unmounted while reading: the file may be closed already,
           // and a layer must not be registered on it.
           if (gen !== opGen.current) return;
@@ -545,6 +582,7 @@ export function AddNetcdfDialog({
             fillValue: channels[0].fillValue,
             scaleFactor: channels[0].scaleFactor,
             addOffset: channels[0].addOffset,
+            mercatorRows,
           });
           const layerId = addImageOverlayLayer(
             `${baseName} - ${variable} (RGB)`,
@@ -559,7 +597,11 @@ export function AddNetcdfDialog({
               sourceKind: NETCDF_IMAGE_SOURCE_KIND,
               // Identify reads cell values, not features, exactly as the
               // single-band path does; a composite reports all three channels.
-              metadata: { variable, pixelIdentify: true },
+              metadata: {
+                variable,
+                pixelIdentify: true,
+                [MERCATOR_ROWS_METADATA_KEY]: mercatorRows,
+              },
             },
           );
           // A composite is by definition built on a band axis, so the file
@@ -667,8 +709,9 @@ export function AddNetcdfDialog({
     // ramps the catalogue is still sampling; baking before one resolves
     // would silently paint viridis under the chosen name.
     await warmNetcdfColormap(colormap);
+    const mercatorRows = await needsMercatorRows(appApi);
     if (gen !== opGen.current) return;
-    const image = bakeNetcdfImage(grid, symbology);
+    const image = bakeNetcdfImage(grid, symbology, mercatorRows);
     const layerId = addImageOverlayLayer(
       `${baseName} - ${variable}`,
       {
@@ -685,6 +728,8 @@ export function AddNetcdfDialog({
           // tooltip should say so — the same marker COG-backed Time
           // Slider sources use.
           pixelIdentify: true,
+          // How the baked rows are spaced, so the 3-D globe places them so.
+          [MERCATOR_ROWS_METADATA_KEY]: mercatorRows,
         },
       },
     );

@@ -94,7 +94,20 @@ function makeFakes() {
 
   const Cesium = {
     GeographicTilingScheme: class {},
-    WebMercatorTilingScheme: class {},
+    WebMercatorTilingScheme: class {
+      options?: Record<string, unknown>;
+      constructor(options?: Record<string, unknown>) {
+        this.options = options;
+      }
+    },
+    Cartesian2: class {
+      x: number;
+      y: number;
+      constructor(x: number, y: number) {
+        this.x = x;
+        this.y = y;
+      }
+    },
     BoundingSphere: class {
       center = { x: 0, y: 0, z: 0 };
       radius = 1;
@@ -1424,6 +1437,100 @@ describe("CesiumLayerSync", () => {
     assert.equal(f.calls.imageryRemoved.length, 3);
   });
 
+  it("places an image with Web Mercator rows on a Web Mercator tile", async () => {
+    const sync = newSync(f);
+    const corners = [
+      [-10, 75],
+      [20, 75],
+      [20, 15],
+      [-10, 15],
+    ];
+    sync.sync([
+      mkLayer({
+        id: "nc",
+        type: "image",
+        source: { url: "data:image/png;base64,AAA", coordinates: corners },
+        metadata: { sourceKind: "netcdf-image", mercatorRows: true },
+      }),
+    ]);
+    await f.flush();
+    // Not the geographic single tile, which would stretch the rows evenly in latitude.
+    assert.equal(f.calls.singleTileProviders.length, 0);
+    const options = f.calls.urlProviders.at(-1) as {
+      maximumLevel: number;
+      rectangle: unknown;
+      tilingScheme: { options: Record<string, { x: number; y: number }> };
+    };
+    assert.equal(options.maximumLevel, 0);
+    assert.deepEqual(options.rectangle, { west: -10, south: 15, east: 20, north: 75 });
+    const { rectangleSouthwestInMeters: sw, rectangleNortheastInMeters: ne } =
+      options.tilingScheme.options;
+    const meters = (degrees: number) => (6378137 * degrees * Math.PI) / 180;
+    const y = (lat: number) => 6378137 * Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
+    assert.ok(Math.abs(sw.x - meters(-10)) < 1e-6 && Math.abs(ne.x - meters(20)) < 1e-6);
+    assert.ok(Math.abs(sw.y - y(15)) < 1e-6 && Math.abs(ne.y - y(75)) < 1e-6);
+    assert.equal(f.calls.imageryAdded.length, 1);
+  });
+
+  it("reads a whole-world Web Mercator image's corners in order, not as an antimeridian crossing", async () => {
+    const sync = newSync(f);
+    sync.sync([
+      mkLayer({
+        id: "nc-world",
+        type: "image",
+        source: {
+          url: "data:image/png;base64,AAA",
+          coordinates: [
+            [-180, 85.0511287798066],
+            [179.5, 85.0511287798066],
+            [179.5, -85.0511287798066],
+            [-180, -85.0511287798066],
+          ],
+        },
+        metadata: { sourceKind: "netcdf-image", mercatorRows: true },
+      }),
+    ]);
+    await f.flush();
+    assert.equal(f.calls.singleTileProviders.length, 0);
+    const options = f.calls.urlProviders.at(-1) as { rectangle: unknown };
+    assert.deepEqual(options.rectangle, {
+      west: -180,
+      south: -85.0511287798066,
+      east: 179.5,
+      north: 85.0511287798066,
+    });
+  });
+
+  for (const [grid, west, east] of [
+    ["whole-world", -180, 180],
+    ["wide", -100, 100],
+  ] as const) {
+    it(`reads a ${grid} image's corners in order when its rows are evenly spaced in latitude`, async () => {
+      // As a grid added to a map in another CRS is baked.
+      const sync = newSync(f);
+      sync.sync([
+        mkLayer({
+          id: "nc-latitude",
+          type: "image",
+          source: {
+            url: "data:image/png;base64,AAA",
+            coordinates: [
+              [west, 90],
+              [east, 90],
+              [east, -90],
+              [west, -90],
+            ],
+          },
+          metadata: { sourceKind: "netcdf-image", mercatorRows: false },
+        }),
+      ]);
+      await f.flush();
+      assert.equal(f.calls.urlProviders.length, 0);
+      const { rectangle } = f.calls.singleTileProviders.at(-1)?.options ?? {};
+      assert.deepEqual(rectangle, { west, south: -90, east, north: 90 });
+    });
+  }
+
   it("renders an image layer via SingleTileImageryProvider from bounds or coordinates", async () => {
     const sync = newSync(f);
     sync.sync([
@@ -1584,6 +1691,36 @@ describe("CesiumLayerSync", () => {
       west: 0,
       south: 10,
       east: 20,
+      north: 20,
+    });
+  });
+
+  it("takes a NetCDF image's corners past ±180 as they are, not as an antimeridian crossing", async () => {
+    // A grid over 100..360 is baked at -262..2. Swapping its edges, as for 179..-179,
+    // would squeeze it into 2..98, the part of the world it leaves out.
+    const sync = newSync(f);
+    sync.sync([
+      mkLayer({
+        id: "img",
+        type: "image",
+        source: {
+          url: "data:image/png;base64,AAA",
+          coordinates: [
+            [-262, 20],
+            [2, 20],
+            [2, 10],
+            [-262, 10],
+          ],
+        },
+        metadata: { sourceKind: "netcdf-image" },
+      }),
+    ]);
+    await f.flush();
+    assert.equal(f.calls.singleTileProviders.length, 1);
+    assert.deepEqual(f.calls.singleTileProviders[0].options?.rectangle, {
+      west: -262,
+      south: 10,
+      east: 2,
       north: 20,
     });
   });
