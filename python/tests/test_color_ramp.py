@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+from fractions import Fraction
+
 import pytest
 
 from geolibre.color_ramp import (
@@ -26,13 +29,112 @@ def test_interpolate_hex_endpoints_and_midpoint():
     assert interpolate_hex("#000000", "#ffffff", 0.5) == "#808080"
 
 
+@pytest.mark.parametrize(
+    ("end", "expected"),
+    [("#010101", "#010101"), ("#030303", "#020202"), ("#050505", "#030303")],
+)
+def test_interpolate_hex_rounds_exact_halves_like_math_round(end, expected):
+    assert interpolate_hex("#000000", end, 0.5) == expected
+
+
+def test_interpolate_hex_does_not_round_a_float_just_below_half_up():
+    assert interpolate_hex("#000000", "#010101", 0.49999999999999994) == "#000000"
+
+
+@pytest.mark.parametrize(
+    "ratio",
+    [
+        None,
+        True,
+        "0.5",
+        [],
+        {},
+        0.5j,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.1,
+        1.1,
+        10**1000,
+    ],
+)
+def test_interpolate_hex_rejects_invalid_ratio(ratio):
+    with pytest.raises(ValueError, match="ratio must be a finite number between 0 and 1"):
+        interpolate_hex("#000000", "#ffffff", ratio)
+
+
+def test_interpolate_hex_accepts_decimal_ratios():
+    assert interpolate_hex("#000000", "#ffffff", Decimal("0.5")) == "#808080"
+    assert interpolate_hex("#000000", "#010101", Decimal("0.5")) == "#010101"
+    # Node reads this literal as the double 0.5, so the TS result is #010101.
+    assert interpolate_hex("#000000", "#010101", Decimal("0.49999999999999999")) == "#010101"
+    assert interpolate_hex("#000000", "#ffffff", Decimal("1")) == "#ffffff"
+
+
+def test_interpolate_hex_accepts_fraction_ratios():
+    assert interpolate_hex("#000000", "#ffffff", Fraction(1, 2)) == "#808080"
+    with pytest.raises(ValueError, match="ratio must be a finite number between 0 and 1"):
+        interpolate_hex("#000000", "#ffffff", Fraction(3, 2))
+
+
+@pytest.mark.parametrize(
+    "ratio",
+    [Decimal("NaN"), Decimal("Infinity"), Decimal("-0.1"), Decimal("1.5")],
+)
+def test_interpolate_hex_rejects_invalid_decimal_ratio(ratio):
+    with pytest.raises(ValueError) as error:
+        interpolate_hex("#000000", "#ffffff", ratio)
+    assert str(error.value) == f"ratio must be a finite number between 0 and 1, got {ratio!r}"
+
+
+def test_interpolate_hex_accepts_numpy_real_scalars_and_rejects_invalid_ones():
+    np = pytest.importorskip("numpy")
+
+    assert interpolate_hex("#000000", "#ffffff", np.float32(0.5)) == "#808080"
+    # float(np.float32(0.002)) is 0.0020000000949949026; Node computes
+    # Math.round(250 * 0.0020000000949949026) as 1, while float32 math gives 0.5 -> 0.
+    assert interpolate_hex("#000000", "#fa0000", np.float32(0.002)) == "#010000"
+    assert interpolate_hex("#000000", "#010101", np.float64(0.5)) == "#010101"
+    assert interpolate_hex("#000000", "#ffffff", np.float64(1.0)) == "#ffffff"
+    assert interpolate_hex("#000000", "#ffffff", np.int64(0)) == "#000000"
+
+    for ratio in (np.bool_(True), np.float64("nan")):
+        with pytest.raises(ValueError, match="ratio must be a finite number between 0 and 1"):
+            interpolate_hex("#000000", "#ffffff", ratio)
+
+
 def test_interpolate_ramp_colors_count_and_ends():
     colors = interpolate_ramp_colors("viridis", 5)
     assert len(colors) == 5
     assert colors[0] == "#440154"
     assert colors[-1] == "#fde725"
-    # count <= 1 returns the single end color.
     assert interpolate_ramp_colors("viridis", 1) == ["#fde725"]
+
+
+@pytest.mark.parametrize("count", [0, -1, 0.5])
+def test_interpolate_ramp_colors_returns_empty_below_one(count):
+    assert interpolate_ramp_colors("viridis", count) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "count", "expected"),
+    [
+        ("plasma", 3, ["#0d0887", "#c54879", "#f0f921"]),
+        (
+            "viridis",
+            7,
+            ["#440154", "#3b3571", "#31688e", "#339084", "#35b779", "#99cf4f", "#fde725"],
+        ),
+        (
+            "gray",
+            7,
+            ["#000000", "#2b2b2b", "#555555", "#808080", "#aaaaaa", "#d5d5d5", "#ffffff"],
+        ),
+        ("terrain", 3, ["#333399", "#b1dc5a", "#ffffff"]),
+    ],
+)
+def test_interpolate_ramp_colors_matches_node_typescript_results(name, count, expected):
+    assert interpolate_ramp_colors(name, count) == expected
 
 
 def test_equal_interval_breaks():

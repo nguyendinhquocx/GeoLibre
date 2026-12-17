@@ -431,6 +431,32 @@ describe("CesiumEngine camera publishing", () => {
     } as never);
   });
 
+  it("cancels a running native flight when it places the camera", () => {
+    const fakes = makeViewer();
+    let cancelled = 0;
+    fakes.viewer.camera.cancelFlight = () => {
+      cancelled++;
+    };
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    engine.applyView(VIEW);
+    // Otherwise a zoom flight still in the air carries the old tilt back.
+    assert.equal(cancelled, 1);
+    engine.destroy();
+  });
+
+  it("still reports a story chapter's arrival when a placement cuts its flight short", () => {
+    const fakes = makeViewer();
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    let arrived = 0;
+    engine.applyStoryChapterCamera({ center: [30, 10], zoom: 8 }, "flyTo", false, () => arrived++);
+    // Cesium's cancelFlight drops the flight's complete callback.
+    engine.applyView(VIEW);
+    assert.equal(arrived, 1);
+    (fakes.flights.at(-1) as { complete: () => void }).complete();
+    assert.equal(arrived, 1);
+    engine.destroy();
+  });
+
   it("suppresses the echo of its own applyView", () => {
     const fakes = makeViewer();
     const engine = new CesiumEngine(makeCesium(), fakes.viewer);
@@ -1183,17 +1209,46 @@ describe("CesiumEngine animation durations", () => {
 
   const durationOf = (flight: unknown) => (flight as { duration?: number }).duration;
 
-  it("matches the 2D map's 1s orientation resets", () => {
-    // MapLibre's resetNorth/resetNorthPitch animate over 1s and
-    // MapController.resetPitch sets 1000ms explicitly to match them. A 500ms
-    // globe would run the same click at double speed (#2265 review).
+  it("matches the 2D map's 300ms orientation resets", () => {
+    // Every engine shares ORIENTATION_RESET_MS, so the same click runs at one
+    // speed whichever renderer draws (#2265 review).
     for (const reset of ["resetNorth", "resetNorthPitch", "resetPitch"] as const) {
       const fakes = makeViewer();
       const engine = new CesiumEngine(makeCesium(), fakes.viewer);
       engine[reset]();
-      assert.equal(durationOf(fakes.flights[0]), 1, `${reset} must animate over 1s`);
+      assert.equal(durationOf(fakes.flights[0]), 0.3, `${reset} must animate over 300ms`);
       engine.destroy();
     }
+  });
+
+  it("finishes a running orientation reset when the other one starts (#4137)", () => {
+    const fakes = makeViewer();
+    const engine = new CesiumEngine(makeCesium(), fakes.viewer);
+    type Flight = { offset: { heading: number }; complete: () => void };
+    const last = () => fakes.flights.at(-1) as Flight;
+    // The fake lands a flight at once, so put the camera back part-way.
+    const midFlight = () =>
+      fakes.viewer.camera.lookAt(
+        { x: 0, y: 0, z: 0 } as never,
+        { heading: Math.PI / 4, pitch: -Math.PI / 4, range: 1e6 } as never,
+      );
+    const resetPitchHeading = () => {
+      midFlight();
+      engine.resetPitch();
+      return last().offset.heading;
+    };
+    const keepsBearing = (heading: number) => Math.abs(heading - Math.PI / 4) < 1e-6;
+
+    engine.resetNorth();
+    assert.equal(resetPitchHeading(), 0, "the bearing reset is carried over");
+
+    last().complete();
+    assert.ok(keepsBearing(resetPitchHeading()), "a landed reset is not carried over");
+
+    engine.resetNorth();
+    engine.zoomIn();
+    assert.ok(keepsBearing(resetPitchHeading()), "nor is one another move cancelled");
+    engine.destroy();
   });
 
   it("matches MapController.flyTo's 800ms default when no duration is given", () => {

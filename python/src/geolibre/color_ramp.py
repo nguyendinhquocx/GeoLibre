@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import decimal
 import math
+import numbers
 from typing import Any
 
 # Mirror of VECTOR_COLOR_RAMPS in packages/core/src/color-ramp.ts. Keep the
@@ -70,6 +71,12 @@ def _to_hex(r: int, g: int, b: int) -> str:
     return "#" + "".join(f"{channel:02x}" for channel in (r, g, b))
 
 
+def _js_round(value: float) -> int:
+    """Round like JavaScript ``Math.round`` for finite channel values."""
+    lower = math.floor(value)
+    return int(lower + 1 if value - lower >= 0.5 else lower)
+
+
 def interpolate_hex(start: str, end: str, ratio: float) -> str:
     """Linearly interpolate between two ``#rrggbb`` colors.
 
@@ -80,13 +87,29 @@ def interpolate_hex(start: str, end: str, ratio: float) -> str:
 
     Returns:
         The interpolated ``#rrggbb`` color.
+
+    Raises:
+        ValueError: If ``ratio`` is not a finite number in ``[0, 1]``.
     """
+    if isinstance(ratio, bool) or not isinstance(ratio, (numbers.Real, decimal.Decimal)):
+        raise ValueError(f"ratio must be a finite number between 0 and 1, got {ratio!r}")
+    if isinstance(ratio, decimal.Decimal):
+        invalid_ratio = not ratio.is_finite() or ratio < 0 or ratio > 1
+    else:
+        # Range-check before math.isfinite: it converts to float and raises
+        # OverflowError for huge ints such as 10**1000.
+        invalid_ratio = ratio < 0 or ratio > 1 or not math.isfinite(ratio)
+    if invalid_ratio:
+        raise ValueError(f"ratio must be a finite number between 0 and 1, got {ratio!r}")
+    # TS computes in float64; keeping np.float32/Decimal/Fraction arithmetic can
+    # land on the other side of .5.
+    ratio = float(ratio)
     sr, sg, sb = _parse_hex(start)
     er, eg, eb = _parse_hex(end)
     return _to_hex(
-        round(sr + (er - sr) * ratio),
-        round(sg + (eg - sg) * ratio),
-        round(sb + (eb - sb) * ratio),
+        _js_round(sr + (er - sr) * ratio),
+        _js_round(sg + (eg - sg) * ratio),
+        _js_round(sb + (eb - sb) * ratio),
     )
 
 
@@ -98,10 +121,13 @@ def interpolate_ramp_colors(name: str, count: int) -> list[str]:
         count: Number of colors to produce.
 
     Returns:
-        ``count`` hex colors (a single end color when ``count <= 1``).
+        ``count`` hex colors (empty when ``count < 1`` and a single end color
+        when ``count == 1``).
     """
     colors = get_color_ramp(name)
-    if count <= 1:
+    if count < 1:
+        return []
+    if count == 1:
         return [colors[-1]]
     result = []
     for index in range(count):
