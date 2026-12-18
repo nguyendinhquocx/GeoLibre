@@ -18,7 +18,7 @@ import * as maplibregl from "maplibre-gl";
 export { layerControlPaintToStyle, restoreControlOrder } from "./layer-control-host";
 import { unregisterAllGeoJsonVtSourcesForOwner } from "./geojson-vt-protocol";
 import { globeSafeMaxZoom } from "./globe-fit-bounds";
-import { drawExtentOnCanvas } from "./extent-drawing";
+import { createExtentDrawingSlot, drawExtentOnCanvas } from "./extent-drawing";
 import { captureEngineImage } from "./map-capture";
 import type { CameraIdleEvent, ExtentDrawingOptions, MapExtent } from "./map-engine";
 import { installLayerBlendModes } from "./layer-blend-modes";
@@ -37,6 +37,7 @@ export { defaultBlankBackgroundColor };
 import {
   cameraAltitudeFromProjectedCamera,
   installMapTransformCompat,
+  projectedCameraTerrainOffset,
   type ProjectedCameraLike,
 } from "./map-transform-compat";
 import {
@@ -109,9 +110,26 @@ export class MapController extends MapControllerHighlight implements MapEngine {
        * layer/basemap state back to the global store.
        */
       controlVisibility?: Partial<Record<BuiltInMapControl, boolean>>;
+      /**
+       * Whether this controller may write to the global external-native paint
+       * bridge and deck order handler. Secondary panes and overview maps pass
+       * `false` so pane-scoped edits never leak onto the primary map's plugins.
+       */
+      allowExternalBridge?: boolean;
+      /**
+       * Called after an automatic reconnect recovery finishes loading the
+       * previously unreachable remote basemap style, so the host can re-mount
+       * plugin layers and highlights onto the recovered style.
+       */
+      onBasemapStyleRecovered?: () => void;
     },
   ): maplibregl.Map {
+    this.allowExternalBridge = options.allowExternalBridge ?? true;
     const view = options.mapView;
+    this.clearBasemapRecoveryState();
+    this.usingOfflineBasemapFallback = false;
+    this.awaitingDeferredMapboxStyle = false;
+    this.onBasemapStyleRecovered = options.onBasemapStyleRecovered ?? null;
     if (options.controlVisibility) {
       this.controlVisibility = {
         ...this.controlVisibility,
@@ -129,6 +147,7 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     // Start blank and apply it below, as soon as the listeners are wired — the
     // path a project saved with a Mapbox basemap and a split-view pane both take.
     const deferMapboxStyle = isMapboxStyleUrl(this.basemapStyleUrl);
+    this.awaitingDeferredMapboxStyle = deferMapboxStyle;
     // A map in a custom CRS also starts blank: its style is built once the CRS
     // resolves (syncMapCrs below), so the Web Mercator basemap never loads.
     const deferCrsStyle = normalizeMapCrs(mapPreferences.mapCrs) !== undefined;
@@ -185,8 +204,13 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     // The transform constraint is installed by the MapCanvas effect that
     // fires on mount, so calling applyMapPreferences here would only add a
     // redundant jumpTo that can interrupt the initial camera.
-    const handleStyleReady = () => {
+    const handleStyleReady = (fromStyleLoad: boolean) => {
       this.styleReady = true;
+      // Only reset pending recovery state on `style.load`, not on the first
+      // map `load` event: basemap tiles that fail between `style.load` and
+      // `load` settle and still trigger `load`, so resetting there would wipe
+      // out the failed source records needed for reconnect recovery.
+      const recovered = fromStyleLoad ? this.markBasemapStyleLoaded() : false;
       this.resetLayerSyncCache();
       // Retried here because the constructor call above is a no-op if the
       // painter does not exist yet: it leaves support undecided rather than
@@ -208,9 +232,11 @@ export class MapController extends MapControllerHighlight implements MapEngine {
       this.setBlankBackgroundColor(this.blankBackgroundColor);
       this.addLayerControl();
       this.restoreHighlight();
+      if (recovered) this.onBasemapStyleRecovered?.();
     };
-    this.map.on("style.load", handleStyleReady);
-    this.map.once("load", handleStyleReady);
+    this.map.on("style.load", () => handleStyleReady(true));
+    this.map.once("load", () => handleStyleReady(false));
+    this.installBasemapRecoveryListeners(this.map);
     this.map.once("idle", () => this.enforceProjection());
     // Keep the Map CRS indicator aligned when projection changes directly via
     // map.setProjection (for example from scripting/plugins) outside store preferences.
@@ -368,7 +394,7 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     this.storyOpacities.clear();
     this.pendingViewClamp = false;
     for (const dispose of this.searchDisposers) dispose();
-    this.extentDrawingDispose?.();
+    this.extentDrawingSlot.dispose();
     this.removeNavigationControl();
     this.removeFullscreenControl();
     this.removeCompassControl();
@@ -389,6 +415,11 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     // be restored onto it.
     this.basemapOriginalTextFields.clear();
     this.abortPendingMapboxStyle();
+    this.removeBasemapRecoveryListeners();
+    this.clearBasemapRecoveryState();
+    this.usingOfflineBasemapFallback = false;
+    this.awaitingDeferredMapboxStyle = false;
+    this.onBasemapStyleRecovered = null;
     this.removeClusterZoomListener();
     this.removeBasemapOcclusionZoomListener();
     this.removePendingNativeFilterListener();
@@ -415,6 +446,8 @@ export class MapController extends MapControllerHighlight implements MapEngine {
 
   setStyle(url: string): void {
     if (!this.map) return;
+    this.clearBasemapRecoveryState();
+    this.awaitingDeferredMapboxStyle = false;
     this.basemapStyleUrl = url;
     this.applyStyleToMap(url);
     // Switching to/from a planetary basemap changes the active body (the store's
@@ -447,12 +480,17 @@ export class MapController extends MapControllerHighlight implements MapEngine {
 
   setBlankBackgroundColor(color: string | null): void {
     this.blankBackgroundColor = color;
-    if (this.basemapStyleUrl !== BLANK_BASEMAP || !this.map?.getLayer(BLANK_BACKGROUND_LAYER_ID))
+    if (
+      (this.basemapStyleUrl !== BLANK_BASEMAP && !this.usingOfflineBasemapFallback) ||
+      !this.map?.getLayer(BLANK_BACKGROUND_LAYER_ID)
+    )
       return;
     this.map.setPaintProperty(
       BLANK_BACKGROUND_LAYER_ID,
       "background-color",
-      color ?? defaultBlankBackgroundColor(),
+      this.usingOfflineBasemapFallback
+        ? defaultBlankBackgroundColor()
+        : (color ?? defaultBlankBackgroundColor()),
     );
   }
 
@@ -621,6 +659,32 @@ export class MapController extends MapControllerHighlight implements MapEngine {
     }
   }
 
+  readTerrainElevation(lngLat?: [number, number]): number | null {
+    if (!this.map) return null;
+    try {
+      const host = this.map as {
+        _camera?: { projectedCamera?: ProjectedCameraLike };
+      };
+      // Use the same rendered-camera selection as readCameraAltitude(): a globe
+      // style at zero globeness renders Mercator and includes terrain elevation,
+      // while vertical-perspective measures from the unit sphere (offset 0).
+      const rendered = projectedCameraTerrainOffset(host._camera?.projectedCamera);
+      if (rendered?.mode === "vertical-perspective") return 0;
+      if (rendered === null && this.readProjection() === "globe") return 0;
+
+      if (!lngLat && rendered?.mode === "mercator" && rendered.elevation !== null) {
+        return scaleAltitudeToActiveBody(rendered.elevation);
+      }
+      if (!this.isTerrainEnabled() && !this.map.getTerrain?.()) return 0;
+      const target = lngLat ?? this.map.getCenter();
+      const raw = this.map.queryTerrainElevation?.(target);
+      if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+      return scaleAltitudeToActiveBody(raw);
+    } catch {
+      return null;
+    }
+  }
+
   fitLayer(layer: GeoLibreLayer): boolean {
     if (layer.type === "3d-tiles" && this.map) {
       const center = tilesetCenter(layer);
@@ -715,7 +779,7 @@ export class MapController extends MapControllerHighlight implements MapEngine {
 
   private searchDisposers = new Set<() => void>();
 
-  private extentDrawingDispose: (() => void) | null = null;
+  private extentDrawingSlot = createExtentDrawingSlot();
   private selectionDragGuardDispose: (() => void) | null = null;
   private pixelRatioWatchDispose: (() => void) | null = null;
 
@@ -816,19 +880,22 @@ export class MapController extends MapControllerHighlight implements MapEngine {
   }
 
   drawExtent(options: ExtentDrawingOptions): () => void {
-    this.extentDrawingDispose?.();
     const map = this.map;
-    if (!map) return () => {};
-    this.extentDrawingDispose = drawExtentOnCanvas(
-      map.getCanvas(),
-      (point) => {
-        const location = map.unproject([point.x, point.y]);
-        return [location.lng, location.lat];
-      },
-      () => this.suspendNavigation(),
-      options,
+    if (!map) {
+      this.extentDrawingSlot.dispose();
+      return () => {};
+    }
+    return this.extentDrawingSlot.start(options, (wrappedOptions) =>
+      drawExtentOnCanvas(
+        map.getCanvas(),
+        (point) => {
+          const location = map.unproject([point.x, point.y]);
+          return [location.lng, location.lat];
+        },
+        () => this.suspendNavigation(),
+        wrappedOptions,
+      ),
     );
-    return this.extentDrawingDispose;
   }
 
   /**

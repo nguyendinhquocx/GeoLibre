@@ -258,6 +258,14 @@ or blur resets only GeoLibre's own value. Without `getOwnLayer` nothing is
 owned and dashes on plugin layers stop resetting to solid, silently;
 `tests/upstream-contracts.test.ts` checks both halves in the bundle.
 
+`MapboxEngine.readTerrainElevation` (`packages/map/src/mapbox-engine.ts`) falls
+back to the private `map.transform._centerAltitude` field when querying the
+current camera center with terrain enabled and `queryTerrainElevation` returns
+`null` (no DEM tile loaded yet). If a Mapbox bump renames or removes
+`_centerAltitude`, the guard falls through cleanly to `null` (which the status
+readout editor surfaces as temporarily unavailable terrain elevation) and
+`tests/mapbox-engine.test.ts` covers both paths.
+
 ### `@deck.gl/mapbox` and `@deck.gl/maplibre`
 
 `bridgeArcgisDeckControl` (`packages/plugins/src/plugins/arcgis-deck/control-adapter.ts`)
@@ -689,6 +697,11 @@ an open control open. The compiler checks all of it. Rebuild semantics are not
 visible to it, so still drive the control in the app on a bump: toggle a
 grouped layer, reorder inside a group, and hide a group.
 
+`index.css` also hides the control's own toggle icon and paints Lucide's
+`layers` glyph on its `.layer-control-icon` span, as it does for MapLibre's and
+Mapbox's built-in control icons (`tests/map-control-icons.test.ts` checks the
+span and the upstream class names).
+
 ### `maplibre-gl-splat` (`packages/plugins/package.json`)
 
 `packages/plugins/src/plugins/components/splatting.ts` drives
@@ -736,6 +749,25 @@ prevents the key unconditionally again, app undo stops working whenever
 the editor is open. `tests/upstream-contracts.test.ts` checks both in the
 published bundle. On a bump, still delete a selected sketch, press Ctrl+Z,
 and confirm it comes back and the app history is untouched.
+
+### `maplibre-gl-geo-editor` — tool shortcut keys
+
+Since 0.13.0 the editor binds a bare key to each tool while its toolbar is
+open, and its `document` keydown handler calls `preventDefault()` on a match.
+`useGlobalShortcuts` skips an event that is already `defaultPrevented`, so a
+tool key equal to an app bare-letter command shortcut (plain R and U reset the
+camera, as does N; see `toolbar-commands.ts`) silently stops that command
+while the editor is open. `GEO_EDITOR_TOOL_SHORTCUTS` in
+`packages/plugins/src/plugins/maplibre-geo-editor.ts` moves Rectangle and
+Union to Shift+R and Shift+U, and its `onShortcutsChange` handler puts them
+back after the help panel's "Reset defaults", which reloads upstream defaults
+without the `toolShortcuts` option. `tests/upstream-contracts.test.ts` reads
+each mode's `defaultShortcut` from the published bundle, applies those
+overrides, fails if an enabled tool lands on an app shortcut or is missing
+from the parsed catalog, and checks that a reset is undone. If it fails,
+add an override for that tool. If it cannot find the `mode` /
+`defaultShortcut` pairs, find where the bump moved the defaults and update
+the test's pattern.
 
 ### `@geoman-io/maplibre-geoman-free` (`packages/plugins/package.json`) — change-mode and shape-marker internals
 

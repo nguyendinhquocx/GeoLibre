@@ -36,13 +36,22 @@ import {
   closeFloatingPanel,
   getOpenFloatingPanels,
   isPluginEngineSupported,
+  PluginApiIncompatibleError,
+  assertPluginApiCompatible,
+  checkPluginApiCompatibility,
+  resolveHostPluginApiVersion,
   setLocalizedErrorTranslator,
 } from "@geolibre/plugins/runtime";
 import {
-  openControlPanel,
-  closeControlPanel,
-  isControlPanelVisible,
+  openControlPanel as openPluginControlPanel,
+  closeControlPanel as closePluginControlPanel,
+  isControlPanelVisible as isPluginControlPanelVisible,
 } from "@geolibre/plugins/control-panels";
+import {
+  closeOverviewMapPanel,
+  isOverviewMapPanelVisible,
+  openOverviewMapPanel,
+} from "../lib/overview-map-control";
 import {
   addZarrRasterLayer,
   queryZarrLayer,
@@ -98,7 +107,11 @@ import { evaluatePlugin, type PluginPolicyDenial } from "../lib/plugin-policy";
 import { fetchPluginRegistryShared } from "../lib/plugin-registry";
 import { bundleFromZipBytes } from "../lib/plugin-archive-unpack";
 import { CesiumEngine, getPrimaryCesiumControlHost, type MapEngine } from "@geolibre/map";
-import type { GeoLibrePlugin, GeoLibreMapControlPosition } from "@geolibre/plugins";
+import type {
+  GeoLibreExternalPluginManifest,
+  GeoLibreMapControlPosition,
+  GeoLibrePlugin,
+} from "@geolibre/plugins";
 import { invoke } from "@tauri-apps/api/core";
 import { readFile } from "@tauri-apps/plugin-fs";
 import type { RefObject } from "react";
@@ -122,6 +135,7 @@ import {
   PluginPolicyError,
 } from "../lib/external-plugins";
 import { appendDiagnostic } from "../lib/diagnostics";
+import { notify } from "../lib/notify";
 import {
   arcgisAuthErrorKey,
   arcgisLayerTokenProvider,
@@ -579,6 +593,7 @@ export async function installPluginArchive(
   if (policy?.plugins?.sideload === false && !sideloadDecision.allowed) {
     throw new PluginPolicyError(sourcePath, sideloadDecision);
   }
+  const app = createAppAPI(mapControllerRef);
   if (
     policy?.plugins?.allowed !== undefined ||
     policy?.plugins?.blocked?.length ||
@@ -591,11 +606,20 @@ export async function installPluginArchive(
     }
     // Refuse a blocklisted release before the install persists it.
     await assertBundleNotBlocklisted(bundle);
+    // Refuse an API-incompatible archive before overwriting any existing install.
+    assertPluginApiCompatible(bundle.manifest, resolveHostPluginApiVersion(app));
+  } else {
+    // Default path: ask Rust to read only `plugin.json` (avoiding a full-archive
+    // JS read) and check API compatibility before overwriting any existing install.
+    const manifest = await invoke<GeoLibreExternalPluginManifest>(
+      "read_external_plugin_archive_manifest",
+      { sourcePath },
+    );
+    assertPluginApiCompatible(manifest, resolveHostPluginApiVersion(app));
   }
   const pluginId = await invoke<string>("install_external_plugin_archive", {
     sourcePath,
   });
-  const app = createAppAPI(mapControllerRef);
   const wasActive = manager.isActive(pluginId);
   // The archive was overwritten in place for a reinstall; drop the loaded copy
   // so the forced re-scan re-registers the updated version under the same id.
@@ -763,6 +787,9 @@ export function usePluginRegistry() {
         // state may be inconsistent. Project persistence is protected by the
         // early return below; in-memory state is not rolled back.
         reportPluginError(id, "toggle", error);
+        if (error instanceof PluginApiIncompatibleError) {
+          notify.error(error.message);
+        }
         return;
       }
       persistSettledToggle();
@@ -1333,9 +1360,22 @@ export function useTimeSliderAutoClose(mapControllerRef: RefObject<MapEngine | n
  * engine hooks.
  */
 const appApiHost: AppApiHost = {
-  openControlPanel,
-  closeControlPanel,
-  isControlPanelVisible,
+  openControlPanel: (app, id, options) => {
+    if (id === "minimap") {
+      openOverviewMapPanel(options as Parameters<typeof openOverviewMapPanel>[0]);
+      return;
+    }
+    openPluginControlPanel(app, id, options);
+  },
+  closeControlPanel: (app, id) => {
+    if (id === "minimap") {
+      closeOverviewMapPanel();
+      return;
+    }
+    closePluginControlPanel(app, id);
+  },
+  isControlPanelVisible: (id) =>
+    id === "minimap" ? isOverviewMapPanelVisible() : isPluginControlPanelVisible(id),
   plugins: manager,
   projectPluginStateSnapshot,
   persistProjectPluginState,
@@ -1464,6 +1504,7 @@ export function listAssistantActivatablePlugins(): ActivatablePlugin[] {
     plugin.assistant &&
     !manager.isActive(plugin.id) &&
     isPluginEngineSupported(plugin, renderer) &&
+    checkPluginApiCompatibility(plugin, resolveHostPluginApiVersion()).compatible &&
     isPluginVisible(uiProfile, plugin.id)
       ? [
           {

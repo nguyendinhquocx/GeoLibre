@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   FEET_PER_METER,
   formatCameraAltitude,
@@ -9,9 +9,9 @@ import type { MapEngine } from "@geolibre/map";
 import {
   createProjectedReadout,
   formatCoordinate,
-  nextCoordinateFormat,
   normalizeCoordinateEpsgCode,
   normalizeCoordinateFormat,
+  type CoordinateFormat,
   type ProjectedReadout,
 } from "../../lib/coordinate-format";
 import { cn } from "@geolibre/ui";
@@ -23,7 +23,36 @@ import { formatAccuracy, formatSpeedKmh } from "../../lib/gps-tracking";
 import { isMobile } from "../../lib/is-mobile";
 import { autosavePausedMessage } from "../../lib/autosave-status";
 import { useMapCrsLabel } from "../../hooks/useMapCrsLabel";
+import type { StatusReadoutField } from "../../lib/status-readout-editor";
 import { EditOutboxStatus } from "./EditOutboxStatus";
+import { StatusReadoutEditor } from "./StatusReadoutEditor";
+import { useDiagnosticsCounts } from "../../lib/diagnostics";
+
+function StatusBarDiagnosticsButton({
+  compact,
+  onOpenDiagnostics,
+}: {
+  compact: boolean;
+  onOpenDiagnostics: () => void;
+}) {
+  const { t } = useTranslation();
+  const { errorCount, warningCount } = useDiagnosticsCounts();
+  const diagnosticsCount = errorCount + warningCount;
+  return (
+    <button
+      type="button"
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent hover:text-accent-foreground",
+        errorCount > 0 && "text-red-700 dark:text-red-300",
+        errorCount === 0 && warningCount > 0 && "text-amber-700 dark:text-amber-300",
+      )}
+      onClick={onOpenDiagnostics}
+    >
+      <Bug className="h-3 w-3" />
+      {compact ? "Diag" : t("diagnostics.title")}: {diagnosticsCount}
+    </button>
+  );
+}
 
 /**
  * Ground elevation for the readout, in the scale bar's unit family: feet for
@@ -47,8 +76,6 @@ interface StatusBarProps {
    */
   autosaveUnavailable?: boolean;
   compact?: boolean;
-  diagnosticsErrorCount: number;
-  diagnosticsWarningCount: number;
   engineRef?: RefObject<MapEngine | null>;
   onOpenDiagnostics: () => void;
 }
@@ -57,8 +84,6 @@ export function StatusBar({
   autosavePaused = false,
   autosaveUnavailable = false,
   compact = false,
-  diagnosticsErrorCount,
-  diagnosticsWarningCount,
   engineRef,
   onOpenDiagnostics,
 }: StatusBarProps) {
@@ -81,7 +106,6 @@ export function StatusBar({
   const switchToTouchUi = () => {
     setTouchUiMode(getIsCoarsePointer() || isMobile() ? "auto" : "touch");
   };
-  const diagnosticsCount = diagnosticsErrorCount + diagnosticsWarningCount;
   // The pointer readout re-renders this bar on every mouse move; build the
   // autosave notice only when its inputs change (#2860).
   const autosaveNotice = useMemo(() => {
@@ -156,15 +180,47 @@ export function StatusBar({
   // as "not applicable here".
   const elevationText =
     pointerElevation !== null ? formatPointerElevation(pointerElevation, scaleUnit) : null;
-  // Clicking the readout cycles DD -> DMS -> DDM -> UTM -> MGRS -> USNG -> EPSG. The same choice lives
-  // in Settings; this is the shortcut for someone switching notations while
-  // reading a map, which is when it actually comes up. Read live state at click
-  // time so a concurrent preference change is not clobbered.
-  const cycleCoordinateFormat = () => {
-    const current = useAppStore.getState().preferences;
-    const next = nextCoordinateFormat(normalizeCoordinateFormat(current.map.coordinateFormat));
-    setPreferences({ ...current, map: { ...current.map, coordinateFormat: next } });
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [activeField, setActiveField] = useState<StatusReadoutField>("coords");
+  const [focusRequestKey, setFocusRequestKey] = useState(0);
+  const readoutGroupRef = useRef<HTMLDivElement | null>(null);
+  const triggerRefs = useRef<Partial<Record<StatusReadoutField, HTMLButtonElement | null>>>({});
+
+  const openEditorField = (field: StatusReadoutField) => {
+    if (editorOpen && activeField === field) {
+      setEditorOpen(false);
+      return;
+    }
+    setActiveField(field);
+    setEditorOpen(true);
+    setFocusRequestKey((n) => n + 1);
   };
+
+  const closeEditor = useCallback(
+    (restoreFocus = false) => {
+      setEditorOpen(false);
+      if (restoreFocus) {
+        triggerRefs.current[activeField]?.focus();
+      }
+    },
+    [activeField],
+  );
+
+  const handleChangeCoordinateFormat = useCallback(
+    (nextFormat: CoordinateFormat, epsgCode?: number) => {
+      const current = useAppStore.getState().preferences;
+      setPreferences({
+        ...current,
+        map: {
+          ...current.map,
+          coordinateFormat: nextFormat,
+          ...(epsgCode !== undefined ? { coordinateEpsgCode: epsgCode } : {}),
+        },
+      });
+    },
+    [setPreferences],
+  );
 
   // Google Earth Pro's "Eye alt": how high the camera is, as opposed to how
   // high the ground under the cursor is. Sits beside Zoom because it answers
@@ -173,6 +229,19 @@ export function StatusBar({
     cameraAltitude !== null ? formatCameraAltitude(cameraAltitude, scaleUnit) : null;
 
   const bboxText = mapView.bbox ? mapView.bbox.map((n) => n.toFixed(4)).join(", ") : "—";
+
+  const readoutButtonClass = (field: StatusReadoutField) =>
+    cn(
+      "shrink-0 rounded px-1 hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+      editorOpen && activeField === field && "bg-accent text-accent-foreground",
+    );
+
+  const coordsHint = t("statusBar.editCoordsHint", {
+    format: t(`statusBar.coordinateFormat.${coordinateFormat}`, {
+      code: coordinateEpsgCode,
+    }),
+  });
+  const coordsReadoutLabel = `${compact ? "XY" : t("statusBar.coords")}: ${coordText}`;
 
   return (
     <footer
@@ -195,38 +264,100 @@ export function StatusBar({
           <span>{t("mobileShell.more.switchToTouchUi")}</span>
         </button>
       ) : null}
-      <button
-        type="button"
-        className="shrink-0 rounded px-1 hover:bg-accent hover:text-accent-foreground"
-        onClick={cycleCoordinateFormat}
-        title={t("statusBar.coordinateFormatHint", {
-          format: t(`statusBar.coordinateFormat.${coordinateFormat}`, {
-            code: coordinateEpsgCode,
-          }),
-        })}
-      >
-        {compact ? "XY" : t("statusBar.coords")}: {coordText}
-      </button>
-      {elevationText && (
-        <span className="shrink-0" title={t("statusBar.elevationLong")}>
-          {t("statusBar.elevation")}: {elevationText}
-        </span>
-      )}
-      {gpsText && <span className="shrink-0">GPS: {gpsText}</span>}
-      <span className="shrink-0">
-        {t("statusBar.zoom")}: {mapView.zoom.toFixed(2)}
-      </span>
-      {altitudeText && (
-        <span className="shrink-0" title={t("statusBar.cameraAltitudeLong")}>
-          {t("statusBar.cameraAltitude")}: {altitudeText}
-        </span>
-      )}
-      <span className="shrink-0">
-        {t("statusBar.bearing")}: {mapView.bearing.toFixed(1)}°
-      </span>
-      <span className="shrink-0">
-        {t("statusBar.pitch")}: {mapView.pitch.toFixed(1)}°
-      </span>
+      <div ref={readoutGroupRef} className="inline-flex shrink-0 items-center gap-4">
+        <button
+          ref={(el) => {
+            triggerRefs.current.coords = el;
+          }}
+          type="button"
+          data-testid="status-bar-edit-coords"
+          aria-haspopup="dialog"
+          aria-expanded={editorOpen && activeField === "coords"}
+          aria-label={`${coordsReadoutLabel}. ${coordsHint}`}
+          className={readoutButtonClass("coords")}
+          onClick={() => openEditorField("coords")}
+          title={coordsHint}
+        >
+          {coordsReadoutLabel}
+        </button>
+        {elevationText && (
+          <span className="shrink-0" title={t("statusBar.elevationLong")}>
+            {t("statusBar.elevation")}: {elevationText}
+          </span>
+        )}
+        {gpsText && <span className="shrink-0">GPS: {gpsText}</span>}
+        <button
+          ref={(el) => {
+            triggerRefs.current.zoom = el;
+          }}
+          type="button"
+          data-testid="status-bar-edit-zoom"
+          aria-haspopup="dialog"
+          aria-expanded={editorOpen && activeField === "zoom"}
+          className={readoutButtonClass("zoom")}
+          onClick={() => openEditorField("zoom")}
+          title={t("statusBar.editZoomHint")}
+        >
+          {t("statusBar.zoom")}: {mapView.zoom.toFixed(2)}
+        </button>
+        {altitudeText && (
+          <button
+            ref={(el) => {
+              triggerRefs.current.altitude = el;
+            }}
+            type="button"
+            data-testid="status-bar-edit-altitude"
+            aria-haspopup="dialog"
+            aria-expanded={editorOpen && activeField === "altitude"}
+            className={readoutButtonClass("altitude")}
+            onClick={() => openEditorField("altitude")}
+            title={`${t("statusBar.cameraAltitudeLong")}. ${t("statusBar.editAltitudeHint")}`}
+          >
+            {t("statusBar.cameraAltitude")}: {altitudeText}
+          </button>
+        )}
+        <button
+          ref={(el) => {
+            triggerRefs.current.bearing = el;
+          }}
+          type="button"
+          data-testid="status-bar-edit-bearing"
+          aria-haspopup="dialog"
+          aria-expanded={editorOpen && activeField === "bearing"}
+          className={readoutButtonClass("bearing")}
+          onClick={() => openEditorField("bearing")}
+          title={t("statusBar.editBearingHint")}
+        >
+          {t("statusBar.bearing")}: {mapView.bearing.toFixed(1)}°
+        </button>
+        <button
+          ref={(el) => {
+            triggerRefs.current.pitch = el;
+          }}
+          type="button"
+          data-testid="status-bar-edit-pitch"
+          aria-haspopup="dialog"
+          aria-expanded={editorOpen && activeField === "pitch"}
+          className={readoutButtonClass("pitch")}
+          onClick={() => openEditorField("pitch")}
+          title={t("statusBar.editPitchHint")}
+        >
+          {t("statusBar.pitch")}: {mapView.pitch.toFixed(1)}°
+        </button>
+      </div>
+      <StatusReadoutEditor
+        open={editorOpen}
+        activeField={activeField}
+        focusRequestKey={focusRequestKey}
+        onClose={closeEditor}
+        triggerContainerRef={readoutGroupRef}
+        engineRef={engineRef}
+        coordinateFormat={coordinateFormat}
+        coordinateEpsgCode={coordinateEpsgCode}
+        projected={projected}
+        scaleUnit={scaleUnit}
+        onChangeCoordinateFormat={handleChangeCoordinateFormat}
+      />
       {compact ? null : (
         <span className="min-w-0 flex-1 truncate">
           {t("statusBar.bbox")}: {bboxText}
@@ -266,21 +397,11 @@ export function StatusBar({
           {t("statusBar.mapCrs")}: {mapCrsLabel}
         </span>
       )}
-      <button
-        type="button"
-        className={cn(
-          "inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent hover:text-accent-foreground",
-          diagnosticsErrorCount > 0 && "text-red-700 dark:text-red-300",
-          diagnosticsErrorCount === 0 &&
-            diagnosticsWarningCount > 0 &&
-            "text-amber-700 dark:text-amber-300",
-          compact && !autosaveNotice && "ms-auto",
-        )}
-        onClick={onOpenDiagnostics}
+      <div
+        className={cn("inline-flex shrink-0 items-center", compact && !autosaveNotice && "ms-auto")}
       >
-        <Bug className="h-3 w-3" />
-        {compact ? "Diag" : t("diagnostics.title")}: {diagnosticsCount}
-      </button>
+        <StatusBarDiagnosticsButton compact={compact} onOpenDiagnostics={onOpenDiagnostics} />
+      </div>
       {compact ? null : <EditOutboxStatus />}
     </footer>
   );

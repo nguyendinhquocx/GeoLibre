@@ -1,10 +1,11 @@
-import { useAppStore } from "@geolibre/core";
+import { useAppCapability, useAppStore } from "@geolibre/core";
 import { BASEMAP_CONTROL_PLUGIN_ID, GEO_EDITOR_PLUGIN_ID } from "@geolibre/plugins/plugin-ids";
 import { BottomSheet } from "@geolibre/ui";
 import { useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useCvdPreviewStore } from "../../../lib/cvd-preview-store";
+import { useDiagnosticsErrorCount } from "../../../lib/diagnostics";
 import type { ThemeMode } from "../../../hooks/useThemeMode";
 import { setTouchUiMode, useDesktopSettingsStore } from "../../../hooks/useDesktopSettings";
 import type { ProjectFileActions } from "../../../hooks/useProjectFileActions";
@@ -13,7 +14,12 @@ import { IS_MAS_BUILD } from "../../../lib/build-flags";
 import type { Command } from "../../../lib/commands";
 import { entryMenuOffered } from "../../../lib/deployment-gates";
 import { useFieldCrosshairStore } from "../../../lib/field-crosshair";
-import { isDataSourceVisible, isMenuVisible, isPluginVisible } from "../../../lib/ui-profile";
+import {
+  isDataSourceVisible,
+  isMenuItemVisible,
+  isMenuVisible,
+  isPluginVisible,
+} from "../../../lib/ui-profile";
 import type { AddDataKind } from "../AddDataDialog";
 import { openSettingsSection } from "../SettingsDialog";
 import type { AddLayerHandlers, AppApi } from "../toolbar/constants";
@@ -28,7 +34,6 @@ export interface MobileToolbarChromeProps {
   viewer: boolean;
   addDataReady: boolean;
   themeMode: ThemeMode;
-  diagnosticsErrorCount: number;
   shareAvailable: boolean;
   measureVisible: boolean;
   measureSupported: boolean;
@@ -45,6 +50,7 @@ export interface MobileToolbarChromeProps {
   projectFiles: ProjectFileActions;
   onToggleThemeMode: () => void;
   onOpenBasemapExtract: () => void;
+  onOpenOfflineDataPackage?: () => void;
   onAddComment: () => void;
   onOpenDiagnostics: () => void;
   processingCommands: readonly Command[];
@@ -53,6 +59,39 @@ export interface MobileToolbarChromeProps {
   onResetNorth: () => void;
   onResetPitch: () => void;
   onResetPitchBearing: () => void;
+}
+
+function MobileMoreSheetPortal({
+  onClose,
+  title,
+  searchPlaceholder,
+  menuInput,
+}: {
+  onClose: () => void;
+  title: string;
+  searchPlaceholder: string;
+  menuInput: Omit<Parameters<typeof buildMobileMoreMenuItems>[0], "diagnosticsErrorCount">;
+}) {
+  const diagnosticsErrorCount = useDiagnosticsErrorCount();
+  const items = useMemo(
+    () => buildMobileMoreMenuItems({ ...menuInput, diagnosticsErrorCount }),
+    [menuInput, diagnosticsErrorCount],
+  );
+  return (
+    <TouchMenuSheet
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title={title}
+      items={items}
+      defaultDetent="full"
+      modal
+      searchable
+      searchPlaceholder={searchPlaceholder}
+      data-testid="mobile-sheet-more"
+    />
+  );
 }
 
 /**
@@ -65,7 +104,6 @@ export function MobileToolbarChrome({
   viewer,
   addDataReady,
   themeMode,
-  diagnosticsErrorCount,
   shareAvailable,
   measureVisible,
   measureSupported,
@@ -82,6 +120,7 @@ export function MobileToolbarChrome({
   projectFiles,
   onToggleThemeMode,
   onOpenBasemapExtract,
+  onOpenOfflineDataPackage,
   onAddComment,
   onOpenDiagnostics,
   processingCommands,
@@ -94,6 +133,7 @@ export function MobileToolbarChrome({
   const { t } = useTranslation();
   const uiProfile = useDesktopSettingsStore((s) => s.desktopSettings.uiProfile);
   const deploymentCapabilities = useAppStore((s) => s.deploymentCapabilities);
+  const exportDataCapability = useAppCapability("export:data");
   const crosshairActive = useFieldCrosshairStore((s) => s.active);
 
   const canAddData = entryMenuOffered("addData", {
@@ -116,6 +156,11 @@ export function MobileToolbarChrome({
   const canManageSettings = !viewer && deploymentCapabilities.has("settings:manage");
   const canManagePlugins =
     !IS_MAS_BUILD && !viewer && deploymentCapabilities.has("plugins:install");
+  const canOpenOfflineDataPackage =
+    !viewer &&
+    deploymentCapabilities.has("export:data") &&
+    exportDataCapability.granted &&
+    isMenuItemVisible(uiProfile, "project.offlineDataPackage");
 
   const runMobileAction = (action: () => void) => {
     onSelectMobileTab?.(null);
@@ -137,9 +182,8 @@ export function MobileToolbarChrome({
 
   const gridKey = `${mapLayoutRows}x${mapLayoutCols}`;
 
-  const moreMenuItems = useMemo(() => {
-    if (activeMobileTab !== "more") return [];
-    return buildMobileMoreMenuItems({
+  const moreMenuInput = useMemo(
+    () => ({
       t,
       uiProfile,
       primaryRenderer,
@@ -151,7 +195,6 @@ export function MobileToolbarChrome({
       canRunProcessing,
       canManagePlugins,
       canManageSettings,
-      diagnosticsErrorCount,
       processingCommands,
       onOpenCommandPalette: () => dialogs.setCommandPaletteOpen(true),
       onNewProject: () => dialogs.setNewProjectDialogOpen(true),
@@ -170,46 +213,38 @@ export function MobileToolbarChrome({
       onOpenDiagnostics,
       onSwitchToDesktopUi: switchToDesktopUi,
       onOpenAbout: () => dialogs.setAboutOpen(true),
-    });
-  }, [
-    activeMobileTab,
-    t,
-    uiProfile,
-    primaryRenderer,
-    gridKey,
-    cvdMode,
-    viewer,
-    shareAvailable,
-    canRunProcessing,
-    canManagePlugins,
-    canManageSettings,
-    diagnosticsErrorCount,
-    processingCommands,
-    dialogs,
-    projectFiles,
-    onZoomIn,
-    onZoomOut,
-    onResetNorth,
-    onResetPitch,
-    onResetPitchBearing,
-    onOpenDiagnostics,
-  ]);
+    }),
+    [
+      t,
+      uiProfile,
+      primaryRenderer,
+      gridKey,
+      cvdMode,
+      viewer,
+      shareAvailable,
+      canRunProcessing,
+      canManagePlugins,
+      canManageSettings,
+      processingCommands,
+      dialogs,
+      projectFiles,
+      onZoomIn,
+      onZoomOut,
+      onResetNorth,
+      onResetPitch,
+      onResetPitchBearing,
+      onOpenDiagnostics,
+    ],
+  );
 
   const mobileQuickSheet =
     activeMobileTab === "more" && mobileSheetHostEl
       ? createPortal(
-          <TouchMenuSheet
-            open
-            onOpenChange={(open) => {
-              if (!open) onSelectMobileTab?.(null);
-            }}
+          <MobileMoreSheetPortal
+            onClose={() => onSelectMobileTab?.(null)}
             title={t("mobileShell.sheet.moreTitle")}
-            items={moreMenuItems}
-            defaultDetent="full"
-            modal
-            searchable
             searchPlaceholder={t("mobileShell.menu.searchPlaceholder")}
-            data-testid="mobile-sheet-more"
+            menuInput={moreMenuInput}
           />,
           mobileSheetHostEl,
         )
@@ -276,6 +311,11 @@ export function MobileToolbarChrome({
                   }
                   onToggleMeasure={() => runMobileAction(onToggleMeasure)}
                   onOpenOfflineBasemap={() => runMobileAction(onOpenBasemapExtract)}
+                  onOpenOfflineDataPackage={
+                    onOpenOfflineDataPackage && canOpenOfflineDataPackage
+                      ? () => runMobileAction(onOpenOfflineDataPackage)
+                      : undefined
+                  }
                   onAddComment={() => runMobileAction(onAddComment)}
                 />
               ) : null}
