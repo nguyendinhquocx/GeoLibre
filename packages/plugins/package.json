@@ -67,6 +67,7 @@
     "./raster-palette": "./src/plugins/raster-palette.ts",
     "./raster-symbology-texture": "./src/plugins/raster-symbology-texture.ts",
     "./route-animation-geometry": "./src/plugins/route-animation-geometry.ts",
+    "./route-animation-model": "./src/plugins/route-animation-model.ts",
     "./maplibre-time-slider": "./src/plugins/maplibre-time-slider.ts",
     "./time-slider-histogram": "./src/plugins/time-slider-histogram.ts",
     "./time-slider-symbology": "./src/plugins/time-slider-symbology.ts",
@@ -106,7 +107,7 @@
     "./component-helpers": "./src/component-helpers.ts"
   },
   "dependencies": {
-    "@carbonplan/zarr-layer": "0.12.1",
+    "@carbonplan/zarr-layer": "0.13.0",
     "@deck.gl/aggregation-layers": "^9.4.2",
     "@deck.gl/core": "^9.4.2",
     "@deck.gl/geo-layers": "^9.4.2",
@@ -132,7 +133,7 @@
     "@maplibre/maplibre-gl-directions": "^0.10.1",
     "@math.gl/core": "^4.1.0",
     "@math.gl/geospatial": "^4.1.0",
-    "@strands-agents/sdk": "^1.28.0",
+    "@strands-agents/sdk": "^1.29.0",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@turf/boolean-intersects": "^7.5.1",
