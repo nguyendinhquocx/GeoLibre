@@ -113,7 +113,7 @@ method after a bump.
 
 ### `maplibre-gl`
 
-MapLibre is pinned to an exact version (6.22.0, style spec 27.2.0, both also
+MapLibre is pinned to an exact version (6.23.0, style spec 27.6.0, both also
 in the root `overrides`). Dependabot does not move the overrides, so a bump PR
 that leaves them behind nests a second `maplibre-gl` and fails the build with
 `... is not assignable to parameter of type 'IControl'`; move all of them
@@ -828,6 +828,18 @@ it the write silently stops, and only that first fetch loses its gate (the panel
 also jumps the map to the minimum zoom before adding, which covers the common
 case). `tests/upstream-contracts.test.ts` checks the field and its use; on a
 bump, check whether the Zarr control now forwards `minzoom` so the write can go.
+
+### `@carbonplan/zarr-layer`: private lifecycle fields
+
+A basemap change drops the Zarr custom layer from MapLibre's style without
+calling its `onRemove`, so `reattachZarrLayer` in
+`packages/plugins/src/plugins/components/zarr.ts` adds the live `ZarrLayer` back
+and suppresses `onAdd` for that one call. It reads the layer's private `map`,
+`initPromise` and `isRemoved` fields and calls its private `invalidate()`. If
+upstream renames `map` or `initPromise`, `onAdd` runs a second time and leaks
+WebGL resources and map listeners. `tests/upstream-contracts.test.ts` checks the
+fields; on a bump, also change the basemap with a Zarr layer on the map and
+check that it stays drawn.
 
 ### `@carbonplan/zarr-layer`: private coordinate cache and 0.13 selector semantics
 
@@ -1565,16 +1577,25 @@ worse. The [untested module ratchet](#untested-module-ratchet) below
 keeps the large modules that no test loads from staying out of sight.
 
 `test:frontend:coverage` runs through `scripts/coverage-check.mjs` rather than
-calling `node --test` directly. Node still enforces all three floors; the wrapper
-only re-measures once when **line** coverage alone comes up short with every test
-passing. Line coverage is nondeterministic on CI (GeoLibre#1889: two runs over
-byte-identical sources reported 81.82% and 76.47%, 114 of 444 files differing on
-lines and _none_ on branches or functions), and it is not reproducible locally on
-either Node 22 or 26. Branch and function shortfalls, and any test failure, fail on
-the spot with no retry, so a real regression still fails fast. `classify()` is
-exported and covered by `tests/coverage-check.test.ts` — change the retry policy
-there, not by loosening a floor. If the retry starts firing regularly, fix the
-measurement instead of widening the mitigation.
+calling `node --test` directly. Node still writes the report and enforces all
+three floors, but `scripts/coverage-merge.mjs` first merges the coverage of the
+test processes (one per test file) into one result per source file. Node can
+merge it too, but its line coverage then depends on the order it reads the
+processes' results in. Some source files are compiled in two ways, such as those
+a component test loads through `tests/helpers/vite-hooks.ts`. Node cannot match
+up the two versions, and the lines of the one it reads later replace the other's,
+whichever tests ran them. That is how two runs over byte-identical sources once
+reported 81.82% and 76.47% of lines, with no difference in branches or functions
+(GeoLibre#1889). The script keeps one version of each file, the one in which the
+most functions were called, whatever order it reads them in, so a shortfall is
+not retried. Lines that only the other version ran count as missed: about 850 of
+them, or 0.1 points, when this was written.
+
+Merging is also what lets CI split the tests. Each "Frontend tests" job runs
+`npm run test:frontend:coverage -- --shard=1/3` (and so on), which saves the
+merged coverage of its share of the test files, and the "Frontend coverage" job
+runs it with `--merge` to report on all of them together. Without either flag, it
+does the whole suite in one go.
 
 The backend coverage runs (and `npm run ci`, which calls the `:coverage` variants)
 need `pytest-cov`, from the sidecar's `dev` extra and the identity server's
@@ -1593,9 +1614,9 @@ every file the suite loaded directly or transitively, and compares it with every
 source file under `apps/*/src` and `packages/*/src`. Declaration files, `index.*`
 barrels, locale catalogs, and generated files (an `AUTO-GENERATED`,
 `@generated`, or `DO NOT EDIT` header, plus the Whitebox menu catalog) do not
-count. It runs right after the coverage step in `ci:frontend`, so in CI's "Build
-and test" job and in `npm run ci`; `ci:web` skips it because it does not measure
-coverage. Run it locally after `npm run test:frontend:coverage`.
+count. It runs right after the coverage step in `ci:frontend`, so in CI's
+"Frontend coverage" job and in `npm run ci`; `ci:web` skips it because it does
+not measure coverage. Run it locally after `npm run test:frontend:coverage`.
 
 Every untested source file over 500 lines must be listed in
 `scripts/untested-modules-baseline.json` with its line count, and the check
@@ -1644,7 +1665,7 @@ TypeScript program into ESLint's process. Native compiler/configuration errors
 fail the command. Source roots deliberately exclude vendored Tauri projects;
 the MCP App is outside the existing typed-rule scope, while CI type-checks it
 with `npx tsc -p apps/geolibre-mcp-app --noEmit` in the lint job and builds it
-with `npm run build:mcp-app` in the Build and test job.
+with `npm run build:mcp-app` in the "Build and worker tests" job.
 
 A local comparison on 2026-11-24 used the original ESLint configuration and
 the new complete command sequentially on the same source snapshot (Linux,
@@ -1753,11 +1774,11 @@ render when a deployment configures one.
 | --------------------- | ------------------------- | ----------------- |
 | `rawBytes`            | 3 MiB, minified           | ~2.2 MB           |
 | `gzipBytes`           | 900 KiB, gzip level 9     | ~680 kB           |
-| `firstView.rawBytes`  | 12 MiB, minified          | ~11.9 MiB         |
-| `firstView.gzipBytes` | 3.75 MiB, gzip level 9    | ~3.67 MiB         |
+| `firstView.rawBytes`  | 11.75 MiB, minified       | ~11.6 MiB         |
+| `firstView.gzipBytes` | 3.75 MiB, gzip level 9    | ~3.63 MiB         |
 
 The first-view budgets are the measured size rounded up to the next quarter
-MiB, so they act as a tight ratchet: about 1% raw and 2% gzip headroom on the
+MiB, so they act as a tight ratchet: about 1% raw and 3% gzip headroom on the
 report's figures when set. The Tauri, embed, store and no-CDN builds measured
 the same or smaller. When a change makes the first view smaller, lower them in
 the same PR.

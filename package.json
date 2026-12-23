@@ -55,7 +55,8 @@
     "typecheck:fast": "npm run build -w @geolibre/embed && tsc -b apps/geolibre-desktop --noEmit",
     "ci:web": "npm run lint && npm run check:shared-deps && npm run i18n:tools:check && npm run gallery:check && npm run plugins:docs:check && npm run typecheck:fast && npm run typecheck:tests && npm run test:frontend",
     "ci": "npm run lint && npm run check:shared-deps && npm run ci:frontend && npm run typecheck:tests && npm run ci:backend && npm run check:rust",
-    "ci:frontend": "npm run i18n:tools:check && npm run gallery:check && npm run plugins:docs:check && npm run build && npm run test:frontend:coverage && npm run check:untested-modules && npm run test:worker",
+    "ci:frontend": "npm run ci:build && npm run test:frontend:coverage && npm run check:untested-modules",
+    "ci:build": "npm run i18n:tools:check && npm run gallery:check && npm run plugins:docs:check && npm run build && npm run test:worker",
     "ci:backend": "npm run test:backend:coverage && npm run test:server-api:coverage && npm run test:docker",
     "tauri": "npm run tauri -w geolibre-desktop",
     "tauri:dev": "npm run tauri dev -w geolibre-desktop",
@@ -72,7 +73,8 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@playwright/test": "^1.66.0",
+    "@bcoe/v8-coverage": "^1.0.2",
+    "@playwright/test": "^1.66.1",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.12",
@@ -85,8 +87,8 @@
     "happy-dom": "^21.0.4",
     "linkedom": "^0.18.15",
     "oxlint": "1.98.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "terrio-crs": "0.4.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "terrio-crs": "0.5.0",
     "tsx": "^4.23.16",
     "typescript-eslint": "^8.76.0"
   },
@@ -100,7 +102,7 @@
     "@loaders.gl/compression": {
       "fflate": "^0.8.3"
     },
-    "@maplibre/maplibre-gl-style-spec": "27.2.0",
+    "@maplibre/maplibre-gl-style-spec": "27.6.0",
     "@typescript-eslint/typescript-estree": {
       "minimatch": "^11.0.5"
     },
@@ -116,7 +118,7 @@
       ".": "^2.0.2",
       "minimatch": "^11.0.5"
     },
-    "maplibre-gl": "6.22.0",
+    "maplibre-gl": "6.23.0",
     "miniflare": {
       "undici": "^7.29.0",
       "ws": "^8.23.0"

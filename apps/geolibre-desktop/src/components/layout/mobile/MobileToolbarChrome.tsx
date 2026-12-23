@@ -21,7 +21,7 @@ import {
   isPluginVisible,
 } from "../../../lib/ui-profile";
 import type { AddDataKind } from "../AddDataDialog";
-import { openSettingsSection } from "../SettingsDialog";
+import { openSettingsSection } from "../settings/settings-sections";
 import type { AddLayerHandlers, AppApi } from "../toolbar/constants";
 import { buildMobileMoreMenuItems } from "./buildMobileMoreMenuItems";
 import type { MobileNavTabId } from "./MobileBottomNav";
@@ -196,7 +196,7 @@ export function MobileToolbarChrome({
       canManagePlugins,
       canManageSettings,
       processingCommands,
-      onOpenCommandPalette: () => dialogs.setCommandPaletteOpen(true),
+      onOpenCommandPalette: viewer ? undefined : () => dialogs.setCommandPaletteOpen(true),
       onNewProject: () => dialogs.setNewProjectDialogOpen(true),
       onOpenFromFile: () => void projectFiles.handleOpenFromFile(),
       onOpenFromUrl: () => projectFiles.setProjectUrlDialogOpen(true),
@@ -333,7 +333,9 @@ export function MobileToolbarChrome({
         themeMode={themeMode}
         menuOpen={activeMobileTab === "more"}
         onToggleMenu={() => onSelectMobileTab?.(activeMobileTab === "more" ? null : "more")}
-        onOpenSearch={() => runMobileAction(() => dialogs.setCommandPaletteOpen(true))}
+        onOpenSearch={
+          viewer ? undefined : () => runMobileAction(() => dialogs.setCommandPaletteOpen(true))
+        }
         onOpenAdd={() => onSelectMobileTab?.(activeMobileTab === "add" ? null : "add")}
         onToggleThemeMode={onToggleThemeMode}
       />
