@@ -118,6 +118,7 @@ so and skips the relay; the table notes those cases.
 | Place search and reverse geocoding | Nominatim (`nominatim.openstreetmap.org`) by default; Pelias (`api.geocode.earth`), ArcGIS (`geocode.arcgis.com`), Mapbox, Mapricot (`api.mapricot.com`), Google (`maps.googleapis.com`), and CartoCiudad (`www.cartociudad.es`) when configured. The query text or clicked point is sent. Reverse geocoding asks for consent first. | All | Direct |
 | Routing, isochrones, drive and walk time | `valhalla1.openstreetmap.de` (FOSSGIS Valhalla), or `VITE_ROUTING_ENDPOINT`. The Directions plugin uses `router.project-osrm.org` and asks for consent first. | All | Direct |
 | Pointer elevation readout, elevation profile | `api.open-meteo.com` when 3D terrain has no sample. The status-bar readout is off by default and asks for consent first. | All | Direct |
+| Route Animation flight plan | `api.open-meteo.com`, with the points of the planned path, when 3D terrain is on and the map is zoomed out below zoom 11 (Earth only). | All | Direct |
 | 3D terrain | `s3.amazonaws.com/elevation-tiles-prod` (Terrarium and GeoTIFF tiles); ArcGIS renderer uses `elevation3d.arcgis.com`. | All | Direct |
 | Place info cards | `<lang>.wikipedia.org` (geosearch and page summary) after a one-time consent notice. | All | Direct |
 | Administrative boundaries | `www.geoboundaries.org`, `media.githubusercontent.com` | All | Direct |
@@ -194,7 +195,7 @@ under `packages/plugins/src/plugins/`.
 | Tennessee, US Federal, US State, and US Local GIS | `www.arcgis.com/sharing/rest` for search, the feature service hosts it returns, and `api.us.socrata.com` plus the dataset domain for Socrata portals. About 240 portals in `us-*-gis-catalogs.ts`; their portal URLs are links only. | Direct |
 | Timelapse | `tiles.maps.eox.at`, `gibs.earthdata.nasa.gov` | Direct |
 | USGS DEM | `tnmaccess.nationalmap.gov`, `carto.nationalmap.gov`, and the download URLs it returns | Direct |
-| USGS LiDAR | `index.nationalmap.gov`, `raw.githubusercontent.com`, `planetarycomputer.microsoft.com` | Direct |
+| USGS LiDAR | `index.nationalmap.gov`, `raw.githubusercontent.com`, `planetarycomputer.microsoft.com`, `usalidar.io` (Download Clipped COPC: order, status, and download; on desktop the order and status calls use the native HTTP client) | Direct |
 | USGS NLDI | `api.water.usgs.gov` | Direct |
 | Vantor Open Data | `vantor-opendata.s3.amazonaws.com` | Direct |
 

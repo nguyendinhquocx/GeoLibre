@@ -270,19 +270,19 @@ describe("resolveAircraftModel", () => {
 
 describe("aircraft sizes", () => {
   it("uses real-world base lengths", () => {
-    assert.deepEqual(AIRCRAFT_BASE_LENGTH_M, { drone: 1.5, helicopter: 12, plane: 35 });
+    assert.deepEqual(AIRCRAFT_BASE_LENGTH_M, { drone: 1, helicopter: 12, plane: 8.3 });
   });
 
   it("multiplies the built-in base length by the scale, and keeps custom as metres", () => {
-    assert.equal(aircraftModelScale("plane", 2), 70);
-    assert.equal(aircraftModelScale("drone", 1), 1.5);
+    assert.equal(aircraftModelScale("plane", 2), 16.6);
+    assert.equal(aircraftModelScale("drone", 1), 1);
     assert.equal(aircraftModelScale("custom", 7), 7);
   });
 
   it("clamps a built-in to 0.25..4 at draw time, and leaves custom alone (I4)", () => {
-    // A leftover custom value of 200 must not draw a 7 km plane.
-    assert.equal(aircraftModelScale("plane", 200), 35 * 4);
-    assert.equal(aircraftModelScale("drone", 0.01), 1.5 * 0.25);
+    // A leftover custom value of 200 must not draw a 1.7 km plane.
+    assert.equal(aircraftModelScale("plane", 200), 8.3 * 4);
+    assert.equal(aircraftModelScale("drone", 0.01), 0.25);
     assert.equal(aircraftModelScale("helicopter", 4), 48);
     assert.equal(aircraftModelScale("custom", 200), 200);
     assert.equal(aircraftModelScale("custom", 0.01), 0.01);
@@ -303,11 +303,26 @@ describe("aircraft sizes", () => {
     const metersPerPixel = (zoom: number, lat: number) =>
       (78271.51696 * Math.cos((lat * Math.PI) / 180)) / 2 ** zoom;
     const close = aircraftDrawScale("drone", 1, 24, 0);
-    assert.equal(close, 1.5, "close up it is the real size");
+    assert.equal(close, 1, "close up it is the real size");
     const far = aircraftDrawScale("plane", 1, 5, 40);
     near(far / metersPerPixel(5, 40), ROUTE_MODEL_MIN_PIXELS, 1e-6, "far pixel length");
-    assert.ok(far > 35);
+    assert.ok(far > AIRCRAFT_BASE_LENGTH_M.plane);
     assert.ok(Number.isFinite(aircraftDrawScale("plane", 1, 5, 90)), "pole stays finite");
+  });
+
+  it("scales the minimum pixel floor with the size setting", () => {
+    const metersPerPixel = (zoom: number, lat: number) =>
+      (78271.51696 * Math.cos((lat * Math.PI) / 180)) / 2 ** zoom;
+    for (const zoom of [3, 5, 8]) {
+      const full = aircraftDrawScale("plane", 1, zoom, 20);
+      near(full / metersPerPixel(zoom, 20), ROUTE_MODEL_MIN_PIXELS, 1e-6, `size 1 at zoom ${zoom}`);
+      const quarter = aircraftDrawScale("plane", 0.25, zoom, 20);
+      near(quarter / metersPerPixel(zoom, 20), ROUTE_MODEL_MIN_PIXELS * 0.25, 1e-6, "size 0.25");
+    }
+    // Close in, a 1 m class drone is no longer inflated to 48 px.
+    const drone = aircraftDrawScale("drone", 0.25, 22, 0);
+    assert.equal(drone, aircraftModelScale("drone", 0.25));
+    assert.ok(drone < ROUTE_MODEL_MIN_PIXELS * metersPerPixel(22, 0));
   });
 });
 

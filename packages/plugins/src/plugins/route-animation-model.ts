@@ -21,6 +21,7 @@ import {
   getAircraftHeightUnits,
   getAircraftMesh,
 } from "./route-aircraft-meshes";
+import { aircraftModelShape } from "./route-aircraft-models";
 import {
   bearingBetween,
   haversineMeters,
@@ -275,13 +276,15 @@ export const ROUTE_AIRCRAFT_CHOICES: readonly RouteAircraftChoice[] = [
 ];
 
 /**
- * Real-world length in meters of each built-in aircraft. The built-in meshes
- * are unit-sized, so they are drawn at this length times the model scale.
+ * Real-world length in meters of each built-in aircraft from front to back,
+ * rotors included. The models are one unit long, so they are drawn at this
+ * length times the model scale. Sized after the DJI Matrice 350, the Bell 206
+ * and the Cessna 172.
  */
 export const AIRCRAFT_BASE_LENGTH_M: Record<AircraftKind, number> = {
-  drone: 1.5,
+  drone: 1,
   helicopter: 12,
-  plane: 35,
+  plane: 8.3,
 };
 
 /** Size multiplier range of a built-in aircraft, enforced when it is drawn. */
@@ -290,8 +293,9 @@ export const ROUTE_BUILTIN_MODEL_SCALE_MAX = 4;
 
 /**
  * Smallest on-screen length, in pixels, of the model marker, so an aircraft
- * stays visible when the map is zoomed out. Cesium's `minimumPixelSize` and the
- * built-in deck.gl mesh use this length directly.
+ * stays visible when the map is zoomed out. Cesium's `minimumPixelSize` uses
+ * it directly for a custom model; a built-in mesh multiplies it by the size
+ * setting (see {@link aircraftDrawScale}).
  */
 export const ROUTE_MODEL_MIN_PIXELS = 48;
 
@@ -360,10 +364,18 @@ export function resolveAircraftModel(
   return { kind: "custom", url };
 }
 
+/** The size setting of a built-in aircraft, held to the range its slider has. */
+function clampBuiltinScale(modelScale: number): number {
+  return Math.max(
+    ROUTE_BUILTIN_MODEL_SCALE_MIN,
+    Math.min(ROUTE_BUILTIN_MODEL_SCALE_MAX, modelScale),
+  );
+}
+
 /**
  * Meters per model unit to draw the model at. A built-in unit mesh is drawn at
  * its real length times `modelScale`, clamped to 0.25..4 so a size left over
- * from a custom model cannot draw a 7 km plane. A custom glTF multiplies its
+ * from a custom model cannot draw a 1.7 km plane. A custom glTF multiplies its
  * own units by `modelScale` (glTF models are usually authored in meters).
  *
  * @param kind - The resolved aircraft kind
@@ -372,11 +384,7 @@ export function resolveAircraftModel(
  */
 export function aircraftModelScale(kind: RouteAircraftChoice, modelScale: number): number {
   if (kind === "custom") return modelScale;
-  const clamped = Math.max(
-    ROUTE_BUILTIN_MODEL_SCALE_MIN,
-    Math.min(ROUTE_BUILTIN_MODEL_SCALE_MAX, modelScale),
-  );
-  return AIRCRAFT_BASE_LENGTH_M[kind] * clamped;
+  return AIRCRAFT_BASE_LENGTH_M[kind] * clampBuiltinScale(modelScale);
 }
 
 /**
@@ -389,7 +397,10 @@ export function aircraftModelScale(kind: RouteAircraftChoice, modelScale: number
  * @returns The lift in meters
  */
 export function aircraftHalfHeightMeters(kind: AircraftKind, metersPerUnit: number): number {
-  return (getAircraftHeightUnits(kind) * metersPerUnit) / 2;
+  // The detailed model's own extents once it has loaded, the generated mesh's
+  // before: the lift changes once, when the file arrives.
+  const height = aircraftModelShape(kind)?.height ?? getAircraftHeightUnits(kind);
+  return (height * metersPerUnit) / 2;
 }
 
 /**
@@ -413,7 +424,7 @@ export function aircraftGroundLiftMeters(
     return aircraftHalfHeightMeters(kind, metersPerUnit);
   }
   const m = routeModelTransformMatrix(attitude, 0);
-  const { positions } = getAircraftMesh(kind);
+  const { positions } = aircraftModelShape(kind) ?? getAircraftMesh(kind);
   let minUp = Infinity;
   for (let i = 0; i < positions.length; i += 3) {
     const up = m[2] * positions[i] + m[6] * positions[i + 1] + m[10] * positions[i + 2];
@@ -431,7 +442,8 @@ function metersPerPixel(zoom: number, latitude: number): number {
 /**
  * Size scale for a built-in mesh on deck.gl's SimpleMeshLayer, which has no
  * minimum-pixel option: the real size, or a length of
- * {@link ROUTE_MODEL_MIN_PIXELS} pixels when that is larger (zoomed out).
+ * {@link ROUTE_MODEL_MIN_PIXELS} pixels times the size multiplier when that is
+ * larger (zoomed out), so a small size can shrink the aircraft below the floor.
  *
  * @param kind - Built-in aircraft kind
  * @param modelScale - The user's size multiplier
@@ -447,7 +459,8 @@ export function aircraftDrawScale(
 ): number {
   const real = aircraftModelScale(kind, modelScale);
   if (!Number.isFinite(zoom)) return real;
-  return Math.max(real, ROUTE_MODEL_MIN_PIXELS * metersPerPixel(zoom, latitude));
+  const sizeFactor = clampBuiltinScale(modelScale);
+  return Math.max(real, ROUTE_MODEL_MIN_PIXELS * sizeFactor * metersPerPixel(zoom, latitude));
 }
 
 /**

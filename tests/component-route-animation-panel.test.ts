@@ -6,6 +6,17 @@ import { DEFAULT_LAYER_STYLE, type GeoLibreLayer } from "@geolibre/core";
 import type { GeoLibreAppAPI } from "@geolibre/plugins";
 import type { FeatureCollection } from "geojson";
 import type { FlightPlan } from "../packages/plugins/src/plugins/route-flight-plan-feature";
+import {
+  createFakeMediaRecorder,
+  createFakeOffscreenCanvas,
+  createFakeVideoMap,
+  type FakeRecorder,
+} from "./helpers/fake-video";
+
+// The panel probes for video support when it loads, so the fakes go in first.
+const recorders: FakeRecorder[] = [];
+Object.assign(globalThis, { MediaRecorder: createFakeMediaRecorder(recorders) });
+Object.assign(HTMLCanvasElement.prototype, { captureStream: () => undefined });
 
 // Loaded after the harness so the panel's CSS imports and Vite globals resolve.
 const { RouteAnimationPanel } =
@@ -26,7 +37,10 @@ afterEach(() => {
     playing: false,
     progress: 0,
     loop: false,
+    followCamera: false,
+    cameraView: "chase",
   });
+  useAppStore.setState({ layers: [] });
 });
 
 function layer(id: string, name: string, geometry: unknown): GeoLibreLayer {
@@ -119,6 +133,28 @@ describe("RouteAnimationPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
     assert.ok(screen.getByRole("button", { name: "Expand" }));
     assert.equal(screen.queryAllByRole("combobox").length, 0);
+  });
+
+  it("offers the camera views only while following, and writes the choice", () => {
+    act(() => routeAnimation.openRouteAnimationPanel(noMapApp));
+    renderPanel();
+    const view = () => screen.queryByRole("combobox", { name: "View" }) as HTMLSelectElement | null;
+    assert.equal(view(), null);
+    fireEvent.click(screen.getByRole("button", { name: "Follow" }));
+    assert.deepEqual(
+      Array.from(view()!.options).map((option) => option.textContent),
+      ["Chase", "Bird's eye", "Left side", "Right side", "Front", "Orbit", "Pilot"],
+    );
+    assert.equal(view()!.value, "chase");
+    fireEvent.change(view()!, { target: { value: "orbit" } });
+    assert.equal(routeAnimation.getRouteAnimationSnapshot().cameraView, "orbit");
+    // Only two views can keep the map from turning; the others turn with the route.
+    const rotate = () => screen.queryByRole("button", { name: "Rotate to heading" });
+    const withRotate = Array.from(view()!.options).flatMap((option) => {
+      fireEvent.change(view()!, { target: { value: option.value } });
+      return rotate() ? [option.value] : [];
+    });
+    assert.deepEqual(withRotate, ["chase", "birdseye"]);
   });
 
   describe("3D aircraft marker", () => {
@@ -508,6 +544,7 @@ describe("RouteAnimationPanel", () => {
       routeAnimation.setRouteAnimationSettings({
         flightPlan: null,
         speedMps: 60,
+        speedManual: false,
         markerStyle: "arrow",
         aircraft: "drone",
       });
@@ -536,6 +573,20 @@ describe("RouteAnimationPanel", () => {
 
     it("shows the point count and total length of an existing plan", () => {
       openPanel(PLAN);
+      assert.ok(screen.getByText("3 points, 22.2 km"));
+    });
+
+    it("measures the plan again when the project moves to another body", () => {
+      openPanel(PLAN);
+      const setBody = (ellipsoidId: string) =>
+        act(() => {
+          const { preferences, setPreferences } = useAppStore.getState();
+          setPreferences({ ...preferences, map: { ...preferences.map, ellipsoidId } });
+        });
+      setBody("moon");
+      const onMoon = screen.queryByText("3 points, 6.1 km");
+      setBody("earth");
+      assert.ok(onMoon);
       assert.ok(screen.getByText("3 points, 22.2 km"));
     });
 
@@ -702,6 +753,36 @@ describe("RouteAnimationPanel", () => {
       assert.equal(stub.layers.size, 1);
     });
 
+    it("keeps the planned route when the map is swapped while it plays", async () => {
+      openPanel(PLAN);
+      await settle();
+      const [[id, geojson]] = [...stub.layers];
+      const line = { ...trail, id, geojson } as GeoLibreLayer;
+      act(() => useAppStore.setState({ layers: [line] }));
+      act(() => routeAnimation.setRouteAnimationSettings({ layerId: id, progress: 0.4 }));
+      await settle();
+      const seconds = routeAnimation.getRouteAnimationDurationSeconds();
+      assert.ok(seconds > 0);
+      act(() => routeAnimation.setRouteAnimationSettings({ playing: true }));
+
+      // What the shell does on a swap. The panel stays mounted through it.
+      const plugin = routeAnimation.maplibreRouteAnimationPlugin;
+      const state = plugin.getProjectState?.() as { progress: number };
+      stub = makeFlightStub();
+      stub.layers.set(id, geojson);
+      act(() => {
+        plugin.applyProjectState?.(stub.app, state);
+        routeAnimation.reattachRouteAnimation(stub.app);
+      });
+      await settle();
+      assert.equal(routeAnimation.getRouteAnimationDurationSeconds(), seconds);
+      const after = routeAnimation.getRouteAnimationSnapshot();
+      assert.equal(after.layerId, id);
+      assert.equal(after.progress, state.progress);
+      assert.equal(after.playing, false, "a swap pauses, like opening a project");
+      assert.deepEqual([...stub.layers.keys()], [id], "the plan line is not built twice");
+    });
+
     it("stops collecting clicks when the panel unmounts", () => {
       const view = openPanel();
       fireEvent.click(btn("Plan flight"));
@@ -825,17 +906,162 @@ describe("RouteAnimationPanel", () => {
       assert.equal(speed(), 11, "a speed set by hand is kept");
     });
 
-    it("keeps a speed that came from a saved project", () => {
-      routeAnimation.setRouteAnimationSettings({ speedMps: 25 });
+    it("keeps a manual speed that equals an aircraft default after a reopen", () => {
       openPanel();
       fireEvent.change(screen.getByRole("combobox", { name: "Marker" }), {
         target: { value: "model" },
+      });
+      fireEvent.keyDown(screen.getByRole("slider", { name: "Speed" }), { key: "ArrowLeft" });
+      assert.equal(speed(), 9);
+      routeAnimation.setRouteAnimationSettings({ speedMps: 40, speedManual: true });
+      cleanup();
+      renderPanel();
+      fireEvent.change(screen.getByRole("combobox", { name: "Marker" }), {
+        target: { value: "model" },
+      });
+      fireEvent.click(btn("Plane"));
+      assert.equal(speed(), 40, "a manual 40 survives the reopen");
+    });
+
+    it("keeps a manual speed through a project restore while the panel is open", () => {
+      openPanel();
+      act(() => {
+        routeAnimation.restoreRouteAnimation(stub.app, {
+          speedMps: 70,
+          speedManual: true,
+          markerStyle: "model",
+          open: true,
+        });
+      });
+      fireEvent.click(btn("Helicopter"));
+      assert.equal(speed(), 70, "the restored manual 70 is kept");
+    });
+
+    it("keeps the speed of an older project that has no speedManual key", () => {
+      openPanel();
+      act(() => {
+        routeAnimation.restoreRouteAnimation(stub.app, {
+          speedMps: 40,
+          markerStyle: "model",
+          open: true,
+        });
+      });
+      fireEvent.click(btn("Plane"));
+      assert.equal(speed(), 40);
+    });
+
+    it("still replaces the helicopter's own speed in a project without the speedManual key", () => {
+      openPanel();
+      act(() => {
+        routeAnimation.restoreRouteAnimation(stub.app, {
+          speedMps: 40,
+          aircraft: "helicopter",
+          markerStyle: "model",
+          open: true,
+        });
+      });
+      fireEvent.click(btn("Plane"));
+      assert.equal(speed(), 70);
+    });
+
+    it("keeps a speed that came from a saved project", () => {
+      openPanel();
+      act(() => {
+        routeAnimation.restoreRouteAnimation(stub.app, {
+          speedMps: 25,
+          speedManual: true,
+          markerStyle: "model",
+          open: true,
+        });
       });
       fireEvent.click(btn("Plane"));
       assert.equal(speed(), 25);
     });
   });
   describe("route data changes", () => {
+    const settle = () =>
+      act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+
+    it("keeps the route when the map is swapped while the layer is being read", async () => {
+      let failRead: (error: Error) => void = () => {};
+      const reads = [
+        Promise.resolve((trail as unknown as { geojson: FeatureCollection }).geojson),
+        new Promise<FeatureCollection>((_, reject) => (failRead = reject)),
+      ];
+      // The first read lists the line layers and the second resolves the route.
+      let next = 0;
+      const oldMap = { getSource: () => ({ getData: () => reads[next++] }) };
+      const mapControllerRef = { current: { getMap: () => oldMap as unknown } };
+      const sourceBacked = {
+        ...trail,
+        geojson: undefined,
+        metadata: {
+          sourceKind: "maplibre-gl-vector",
+          externalNativeLayer: true,
+          sourceIds: ["trail-source"],
+        },
+      } as unknown as GeoLibreLayer;
+      act(() => useAppStore.setState({ layers: [sourceBacked] }));
+      act(() => {
+        routeAnimation.openRouteAnimationPanel(noMapApp);
+        routeAnimation.setRouteAnimationSettings({ layerId: "trail" });
+        routeAnimation.setRouteAnimationRoute([
+          [0, 0],
+          [1, 1],
+        ]);
+      });
+      const seconds = routeAnimation.getRouteAnimationDurationSeconds();
+      render(createElement(RouteAnimationPanel, { mapControllerRef } as never));
+      await settle();
+      assert.equal(next, 2, "the panel is reading the layer from the old map");
+
+      mapControllerRef.current = { getMap: () => null };
+      failRead(new Error("The map was removed"));
+      await settle();
+      assert.equal(routeAnimation.getRouteAnimationDurationSeconds(), seconds);
+    });
+
+    it("takes the new line when a project with the same layer id is opened", async () => {
+      act(() => useAppStore.setState({ layers: [trail] }));
+      act(() => routeAnimation.openRouteAnimationPanel(noMapApp));
+      renderPanel();
+      act(() => routeAnimation.setRouteAnimationSettings({ layerId: "trail" }));
+      await settle();
+      const before = routeAnimation.getRouteAnimationDurationSeconds();
+      const longer = layer("trail", "Ridge trail", {
+        type: "LineString",
+        coordinates: [
+          [-83.5, 35.5],
+          [-82.5, 36.5],
+        ],
+      });
+      act(() => {
+        useAppStore.setState({ layers: [longer] });
+        routeAnimation.restoreRouteAnimation(noMapApp, { open: true, layerId: "trail" });
+      });
+      await settle();
+      assert.ok(routeAnimation.getRouteAnimationDurationSeconds() > before * 2);
+    });
+
+    it("brings the route back when the same project is opened again", async () => {
+      act(() => useAppStore.setState({ layers: [trail] }));
+      act(() => routeAnimation.openRouteAnimationPanel(noMapApp));
+      renderPanel();
+      act(() => routeAnimation.setRouteAnimationSettings({ layerId: "trail" }));
+      await settle();
+      const seconds = routeAnimation.getRouteAnimationDurationSeconds();
+      assert.ok(seconds > 0);
+      act(() => {
+        useAppStore.setState((s) => ({ projectGeneration: s.projectGeneration + 1 }));
+        routeAnimation.restoreRouteAnimation(noMapApp, { open: true, layerId: "trail" });
+      });
+      assert.equal(routeAnimation.getRouteAnimationDurationSeconds(), 0, "cleared until resolved");
+      await settle();
+      assert.equal(routeAnimation.getRouteAnimationDurationSeconds(), seconds);
+    });
+
     // V2: the flight plan layer is rebuilt in place once the terrain loads. The
     // panel used to resolve a layer's route only on selection or layer-set
     // changes, so the aircraft kept flying at the old Z.
@@ -939,5 +1165,80 @@ describe("RouteAnimationPanel", () => {
         console.warn = warn;
       }
     });
+  });
+});
+
+describe("RouteAnimationPanel video export", () => {
+  const resolution = () => screen.getByLabelText("Resolution") as HTMLSelectElement;
+  const frameRate = () => screen.getByLabelText("Frame rate") as HTMLSelectElement;
+
+  it("offers the presets and keeps the choice in the settings", () => {
+    act(() => routeAnimation.openRouteAnimationPanel(noMapApp));
+    renderPanel();
+    assert.deepEqual(
+      Array.from(resolution().options).map((option) => option.textContent),
+      ["Screen", "1080p", "720p", "480p", "360p", "180p"],
+    );
+    assert.deepEqual(
+      Array.from(frameRate().options).map((option) => option.textContent),
+      ["24 fps", "30 fps", "60 fps"],
+    );
+    fireEvent.change(resolution(), { target: { value: "1080p" } });
+    fireEvent.change(frameRate(), { target: { value: "24" } });
+    assert.equal(routeAnimation.getRouteAnimationSnapshot().videoPreset, "1080p");
+    assert.equal(routeAnimation.getRouteAnimationSnapshot().videoFps, 24);
+  });
+
+  it("records at the chosen size and frame rate and names the file after them", async () => {
+    const map = createFakeVideoMap();
+    const offscreen = createFakeOffscreenCanvas();
+    const suggested: string[] = [];
+    const createElementOriginal = document.createElement.bind(document);
+    document.createElement = ((tag: string, options?: ElementCreationOptions) =>
+      tag === "canvas"
+        ? offscreen.canvas
+        : createElementOriginal(tag, options)) as typeof document.createElement;
+    Object.assign(window, {
+      showSaveFilePicker: async ({ suggestedName }: { suggestedName: string }) => {
+        suggested.push(suggestedName);
+        return {
+          name: suggestedName,
+          createWritable: async () => ({ write: async () => {}, close: async () => {} }),
+        };
+      },
+    });
+    try {
+      act(() => useAppStore.setState({ layers: [trail] }));
+      act(() =>
+        routeAnimation.openRouteAnimationPanel({
+          getMap: () => map.map,
+        } as unknown as GeoLibreAppAPI),
+      );
+      renderPanel();
+      await waitFor(() => assert.equal(layerSelect().options.length, 2));
+      fireEvent.change(layerSelect(), { target: { value: "trail" } });
+      fireEvent.change(resolution(), { target: { value: "720p" } });
+      fireEvent.change(frameRate(), { target: { value: "60" } });
+      // The length estimate appears once the layer's line has been resolved.
+      await waitFor(() => assert.ok(screen.queryByText(/≈/)));
+      recorders.length = 0;
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /Save as MP4/ }));
+      });
+      await waitFor(() => assert.equal(recorders[0]?.started, true));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+      });
+      await waitFor(() => assert.deepEqual(suggested, ["route-720p-60fps.mp4"]));
+      assert.equal(recorders.length, 1);
+      const { stream, bitsPerSecond } = recorders[0];
+      assert.deepEqual([stream.width, stream.height, stream.fps], [1280, 720, 60]);
+      assert.equal(bitsPerSecond, 8_000_000);
+      assert.equal(map.map.getPixelRatio(), window.devicePixelRatio);
+    } finally {
+      document.createElement = createElementOriginal as typeof document.createElement;
+      delete (window as { showSaveFilePicker?: unknown }).showSaveFilePicker;
+      act(() => useAppStore.setState({ layers: [] }));
+    }
   });
 });

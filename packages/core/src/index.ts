@@ -50,7 +50,9 @@ export * from "./layer-descriptive-metadata";
 export * from "./layer-connection";
 export * from "./map-click-claims";
 export * from "./popup";
+export * from "./popup-rank";
 export * from "./compare";
+export * from "./similar-features";
 export * from "./joins";
 export * from "./virtual-fields";
 export * from "./quick-filters";
@@ -134,6 +136,7 @@ export {
   type GpsStatusFix,
   type NetworkToolKind,
   type RasterToolKind,
+  type SimilarFeaturesReference,
   type StatisticsToolKind,
   type VectorToolKind,
 } from "./store";

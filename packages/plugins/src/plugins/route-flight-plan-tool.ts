@@ -11,9 +11,15 @@
  * throw the plan away.
  */
 import {
+  ELLIPSOIDS,
+  getActiveEllipsoid,
+  getActiveMeanRadiusMeters,
+  meanRadiusMeters,
   normalizeLongitude,
   sampleMapTerrain,
+  sampleRemoteElevations,
   useAppStore,
+  type FetchLike,
   type TerrainMapLike,
 } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
@@ -36,6 +42,7 @@ import {
   buildFlightPlanFeature,
   flightPlanPath,
   flightPlansEqual,
+  unwrapLongitudes,
   type FlightPlan,
 } from "./route-flight-plan-feature";
 import { haversineMeters } from "./route-flight-plan";
@@ -61,10 +68,11 @@ let groundMissing = false;
 let generation = 0;
 let detachClicks: (() => void) | null = null;
 /**
- * Set when a selecting refresh starts and cleared when a refresh completes, so
- * a passive refresh that supersedes a selecting one still selects the layer.
+ * The plan of a selecting refresh from its start until a refresh completes, so
+ * a passive refresh that supersedes it still selects the layer. Another
+ * project's plan does not match it.
  */
-let pendingSelect = false;
+let pendingSelect: FlightPlan | null = null;
 /** Drops the wait for the editor lock on the plan layer to end, if one is armed. */
 let stopRetryWatch: (() => void) | null = null;
 /** True from a write refused by an editor lock until a write succeeds. */
@@ -97,6 +105,17 @@ export function getFlightPlanGroundMissing(): boolean {
 // ---------------------------------------------------------------------------
 // Ground sampling
 // ---------------------------------------------------------------------------
+
+/**
+ * Below this map zoom a DEM pixel is wider than about 100 m, so the drawn ground
+ * averages ridges and valleys and can be a kilometre off in the mountains.
+ */
+const DETAILED_DEM_MIN_ZOOM = 11;
+
+/** Zoom of the map; Infinity on the Cesium globe, which samples its most detailed ground. */
+function mapZoom(app: GeoLibreAppAPI): number {
+  return (getStyleMap(app) as unknown as TerrainMapLike | null)?.getZoom?.() ?? Infinity;
+}
 
 /** MapLibre is synchronous: null for every point when terrain is off, and for points whose DEM tile is not loaded. */
 function sampleMapLibreGround(
@@ -216,11 +235,136 @@ export interface FlightPlanRefreshOptions {
 let groundMemo: (number | null)[] | null = null;
 
 /**
+ * The detailed ground known at each path point {@link groundMemo} was sampled
+ * at, null where there is none. It also keeps the points an edit made zoomed in
+ * watches again, so the edit neither loses their ground nor asks for it twice.
+ */
+let knownGround = new Map<string, number | null>();
+
+/** True when {@link knownGround} was built from this path, in this order. */
+function sameOrder(path: LngLat[]): boolean {
+  const keys = [...new Set(path.map((p) => p.join()))];
+  const known = [...knownGround.keys()];
+  return keys.length === known.length && keys.every((k, i) => k === known[i]);
+}
+
+/**
  * The coarse parent-tile height an edit used for points that were not drawn.
  * Kept beside {@link groundMemo} so a passive refresh that resolves nothing
  * builds the same heights instead of filling those points from their neighbours.
  */
 let coarseMemo: (number | null)[] | null = null;
+
+/** Map zoom {@link coarseMemo} was drawn at, so zooming out does not make it coarser. */
+let coarseZoom = 0;
+
+/** Radius of the body the samples above were taken on. */
+let sampledOnM: number | null = null;
+
+/** The plan whose line still has the heights of the body the project was on before. */
+let oldBodyPlan: FlightPlan | null = null;
+
+/** Wait this long after the last edit before asking the elevation service. */
+const REMOTE_GROUND_DELAY_MS = 600;
+/**
+ * A path with more vertices keeps the ground of the map, to spare the free
+ * service. The path has about one vertex per kilometre plus the corners of the
+ * height profile, so this is about 1000 km, less for a plan with many stretches.
+ */
+const REMOTE_GROUND_MAX_POINTS = 1000;
+
+let remoteTimer: ReturnType<typeof setTimeout> | undefined;
+/** Cancels the requests of a previous ask, whose answer no longer matters. */
+let remoteAbort: AbortController | undefined;
+/**
+ * The plan the service was last asked for, so a failure is not retried on every
+ * DEM event. Follows edits of the heights while the answer is on its way.
+ */
+let remoteAsked: FlightPlan | null = null;
+
+/** Drop a pending ask of the elevation service and cancel its requests in flight. */
+function cancelRemoteGround(): void {
+  clearTimeout(remoteTimer);
+  remoteTimer = undefined;
+  remoteAbort?.abort();
+  remoteAbort = undefined;
+}
+
+/** A fetch aborted by either its own signal (the request timeout) or `cancel`. */
+function fetchUntil(cancel: AbortSignal): FetchLike {
+  return (url, init) => {
+    const both = new AbortController();
+    const stop = (): void => both.abort();
+    init?.signal?.addEventListener("abort", stop, { once: true });
+    cancel.addEventListener("abort", stop, { once: true });
+    if (init?.signal?.aborted || cancel.aborted) stop();
+    return fetch(url, { ...init, signal: both.signal });
+  };
+}
+
+/**
+ * Take the ground still missing under a plan from the public elevation service
+ * the Measure tool uses too (Earth only). When it does not answer, the heights
+ * still settle once the map is zoomed in on the path.
+ *
+ * The plan is read from {@link remoteAsked}, not passed in: the caller sets it
+ * first, and an edit of the heights replaces it while the answer is on its way.
+ */
+function requestRemoteGround(app: GeoLibreAppAPI, path: LngLat[], ground: (number | null)[]): void {
+  cancelRemoteGround();
+  const missing = path.map((_, i) => i).filter((i) => ground[i] === null);
+  if (missing.length === 0 || path.length > REMOTE_GROUND_MAX_POINTS) return;
+  const wanted = (): boolean =>
+    flightPlansEqual(getRouteAnimationSettings().flightPlan, remoteAsked) &&
+    getActiveEllipsoid().id === "earth" &&
+    terrainEnabled(app);
+  remoteTimer = setTimeout(async () => {
+    remoteTimer = undefined;
+    if (!wanted()) return;
+    // Zoomed in meanwhile: the map's ground is detailed, and a later zoomed-out refresh asks again.
+    if (mapZoom(app) >= DETAILED_DEM_MIN_ZOOM) {
+      remoteAsked = null;
+      return;
+    }
+    const abort = new AbortController();
+    remoteAbort = abort;
+    const remote = await sampleRemoteElevations(
+      missing.map((i) => path[i]),
+      fetchUntil(abort.signal),
+    );
+    if (remoteAbort === abort) remoteAbort = undefined;
+    const plan = remoteAsked;
+    if (!plan || abort.signal.aborted || !wanted()) return;
+    const answered = new Map(path.map((p, i) => [p.join(), ground[i]]));
+    missing.forEach((i, k) => {
+      // A path can pass a point twice, and only one of the two may be answered.
+      if (remote[k] !== null) answered.set(path[i].join(), remote[k]);
+    });
+    // Heights edited meanwhile can move the corners of the path: ask for the new ones next.
+    const now = flightPlanPath(plan, getActiveMeanRadiusMeters());
+    const moved = now.some((p) => !answered.has(p.join()));
+    if (moved) remoteAsked = null;
+    if (remote.some((g) => g !== null)) {
+      // The samples are gone when the panel closed meanwhile: go on from those of the request.
+      const aligned = groundMemo !== null && sameOrder(now);
+      const samples = (aligned && groundMemo) || [];
+      const standIns = (aligned && coarseMemo) || [];
+      const merged = now.map((p, i) => samples[i] ?? answered.get(p.join()) ?? null);
+      // Zoomed in, the map has better ground to come for what it has not drawn
+      // yet, so there the answer only stands in.
+      const detailed = mapZoom(app) >= DETAILED_DEM_MIN_ZOOM;
+      groundMemo = detailed ? now.map((_, i) => samples[i] ?? null) : merged;
+      coarseMemo = groundMemo.map((g, i) =>
+        g === null ? (merged[i] ?? standIns[i] ?? null) : null,
+      );
+      knownGround = new Map(now.map((p, i) => [p.join(), merged[i]]));
+    } else if (!moved) {
+      // Nothing answered (the service failed): keep the state as it is.
+      return;
+    }
+    refreshQuietly(app, { select: false });
+  }, REMOTE_GROUND_DELAY_MS);
+}
 
 /** Z values closer than this to the layer's current ones are not written again. */
 const Z_CHANGE_TOLERANCE_M = 1;
@@ -271,36 +415,74 @@ export async function refreshFlightPlanLayer(
 ): Promise<void> {
   generation += 1;
   const mine = generation;
-  if (options.select) pendingSelect = true;
   const plan = getRouteAnimationSettings().flightPlan;
-  const path = plan ? flightPlanPath(plan) : [];
+  if (options.select) pendingSelect = plan;
+  // A selection left by a refresh of another plan (superseded by another
+  // project) must not select this plan's layer later.
+  else if (!flightPlansEqual(pendingSelect, plan)) pendingSelect = null;
+  const radiusM = getActiveMeanRadiusMeters();
+  const path = plan ? flightPlanPath(plan, radiusM) : [];
   if (!plan || path.length < 2) {
-    const existing = findPlanLayer(app);
+    cancelRemoteGround();
+    // Only an edit removes the layer: a passive refresh may run after another
+    // project has opened, on a layer that is not ours.
+    const existing = options.select ? findPlanLayer(app) : null;
     if (existing) {
       deselectRoute(existing);
       app.removeLayer?.(existing);
     }
+    if (writePending) stopRetryWatching();
     layerId = null;
     lastWritten = null;
     groundMemo = null;
     coarseMemo = null;
-    pendingSelect = false;
+    pendingSelect = null;
     setMissing(false);
     return;
   }
-  // A newer call, or a project opened while a sample was pending, wins.
+  const samePlan = (): boolean => flightPlansEqual(getRouteAnimationSettings().flightPlan, plan);
+  // A newer call, or a project or body changed while a sample was pending, wins.
   const stale = (): boolean =>
-    mine !== generation || !flightPlansEqual(getRouteAnimationSettings().flightPlan, plan);
-  // A newer call owns the pending selection and clears it itself; a plan
-  // replaced under this call (another project) must not inherit it.
+    mine !== generation || !samePlan() || getActiveMeanRadiusMeters() !== radiusM;
+  // A newer call owns the pending selection; a plan replaced under this call
+  // (another project) drops it. A body change keeps it for the rebuild.
   const dropStale = (): void => {
-    if (mine === generation) pendingSelect = false;
+    if (mine === generation && !samePlan()) pendingSelect = null;
   };
+  const terrainOn = terrainEnabled(app);
+  // Zoomed far out, the drawn terrain is too coarse to trust and only stands in.
+  const zoom = mapZoom(app);
+  const tooCoarse = terrainOn && zoom < DETAILED_DEM_MIN_ZOOM;
+  // False after the panel closed or another project opened: nothing is sampled yet.
+  const sampled = groundMemo !== null && path.every((p) => knownGround.has(p.join()));
+  // A passive refresh of a line the user has changed ends before sampling the
+  // ground it would throw away. The same check runs again after the samples.
+  if (!options.select && !flightPlansEqual(pendingSelect, plan)) {
+    const changed = findPlanLayer(app);
+    if (changed && !isUntouched(changed, plan)) {
+      if (writePending) stopRetryWatching();
+      return;
+    }
+    // Heights saved with the project are better than coarse ground.
+    if (changed && tooCoarse && !sampled && hasGroundHeights(changed, plan, radiusM)) return;
+  }
   // The terrain as drawn is the only ground a passive refresh trusts: elsewhere
   // MapLibre answers from a coarse parent tile. An edit also falls back to that
   // answer for the points that are not drawn, so a plan never starts blank.
-  const terrainOn = terrainEnabled(app);
-  const memo = groundMemo && groundMemo.length === path.length ? groundMemo : null;
+  // Nothing sampled on another body says anything about this one.
+  const movedBody = sampledOnM !== null && sampledOnM !== radiusM;
+  if (movedBody) {
+    groundMemo = null;
+    coarseMemo = null;
+    knownGround = new Map();
+  }
+  sampledOnM = radiusM;
+  // The memo pairs heights with points by index, so it needs the same points in the same order.
+  const memo = sampled && groundMemo?.length === path.length && sameOrder(path) ? groundMemo : null;
+  // Ground of the terrain before a change says nothing about the new one.
+  const known = path.map((p) =>
+    terrainOn && groundMemo && !options.resampleAll ? (knownGround.get(p.join()) ?? null) : null,
+  );
   let ground: (number | null)[];
   if (options.select) {
     // Arrays are used as they are: awaiting one would delay the MapLibre path by a tick.
@@ -309,9 +491,16 @@ export async function refreshFlightPlanLayer(
     const looseRaw = getStyleMap(app) ? sampleGround(app, path, false) : drawn;
     const loose = Array.isArray(looseRaw) ? looseRaw : await looseRaw;
     if (stale()) return dropStale();
-    groundMemo = drawn;
-    coarseMemo = drawn.map((g, i) => (g === null ? (loose[i] ?? null) : null));
-    ground = drawn.map((g, i) => g ?? loose[i] ?? null);
+    // Zoomed in, the points off screen stay watched: what is known only stands in.
+    const trusted = tooCoarse ? known : drawn;
+    const standIn = drawn.map((g, i) => {
+      const coarse = g ?? loose[i] ?? null;
+      return coarse === null || tooCoarse ? coarse : (known[i] ?? coarse);
+    });
+    groundMemo = trusted;
+    coarseMemo = trusted.map((g, i) => (g === null ? standIn[i] : null));
+    coarseZoom = zoom;
+    ground = trusted.map((g, i) => g ?? standIn[i]);
   } else {
     // Only the points still unknown are sampled again, unless the terrain changed.
     const todo = path
@@ -325,33 +514,70 @@ export async function refreshFlightPlanLayer(
     const fresh = Array.isArray(freshRaw) ? freshRaw : await freshRaw;
     if (stale()) return dropStale();
     const prev = memo && terrainOn ? memo : null;
+    const before = prev && coarseMemo?.length === path.length ? coarseMemo : null;
     // After a terrain change every point starts unresolved, so the ones the new
     // terrain has not drawn yet stay watched. Their old samples only stand in
     // for the heights, like the coarse heights of an edit.
     const merged: (number | null)[] =
-      prev && !options.resampleAll ? prev.slice() : path.map(() => null);
+      prev && !options.resampleAll
+        ? prev.map((g, i) => g ?? (tooCoarse ? known[i] : null))
+        : path.map(() => null);
+    const standIn = path.map((_, i) => prev?.[i] ?? before?.[i] ?? null);
+    const coarser = zoom < coarseZoom && !options.resampleAll;
     todo.forEach((i, k) => {
-      if (fresh[k] !== null && fresh[k] !== undefined) merged[i] = fresh[k];
+      const sample = fresh[k] ?? null;
+      if (sample === null) return;
+      if (!tooCoarse) merged[i] = sample;
+      else if (standIn[i] === null || (!coarser && (prev?.[i] ?? null) === null))
+        standIn[i] = sample;
     });
-    if (prev && options.resampleAll) {
-      const before = coarseMemo?.length === path.length ? coarseMemo : null;
-      coarseMemo = merged.map((g, i) => (g === null ? (prev[i] ?? before?.[i] ?? null) : null));
-    }
+    if (tooCoarse && !coarser) coarseZoom = zoom;
     groundMemo = merged;
-    const coarse = prev && coarseMemo?.length === path.length ? coarseMemo : null;
-    ground = merged.map((g, i) => g ?? coarse?.[i] ?? null);
+    coarseMemo = merged.map((g, i) => (g === null ? standIn[i] : null));
+    ground = merged.map((g, i) => g ?? standIn[i]);
   }
-  const select = options.select || pendingSelect;
+  const detailed = groundMemo;
+  knownGround = new Map(path.map((p, i) => [p.join(), detailed[i] ?? known[i]]));
+  const select = options.select || flightPlansEqual(pendingSelect, plan);
   syncDemWatch?.();
   const existing = findPlanLayer(app);
+  // Only an edit of the plan replaces a layer the user has changed since.
+  if (existing && !select && !isUntouched(existing, plan)) {
+    if (writePending) stopRetryWatching();
+    return;
+  }
+  if (
+    options.select &&
+    remoteAbort &&
+    remoteAsked &&
+    terrainOn &&
+    !movedBody &&
+    flightPlansEqual({ ...plan, points: remoteAsked.points }, plan)
+  ) {
+    // Only the heights were edited: the answer on its way still fits the points.
+    remoteAsked = plan;
+  } else if (
+    options.select ||
+    options.resampleAll ||
+    !existing ||
+    flightPlansEqual(oldBodyPlan, plan)
+  ) {
+    cancelRemoteGround();
+    remoteAsked = null;
+  }
+  if (tooCoarse && !flightPlansEqual(remoteAsked, plan)) {
+    remoteAsked = plan;
+    requestRemoteGround(app, path, detailed);
+  }
   // Terrain is on but nothing is drawn under the path yet (the DEM is still
   // loading): heights built now would count from sea level and overwrite good
   // ones. Keep the layer as it is; the next DEM event tries again.
   if (!options.select && existing && terrainOn && ground.every((g) => g === null)) {
-    finishRefresh(existing, select);
+    // An edit still waiting for the editor stays pending until it is written.
+    if (!writePending) finishRefresh(existing, select);
     return;
   }
-  const built = buildFlightPlanFeature(plan, ground);
+  const built = buildFlightPlanFeature(plan, ground, radiusM);
   if (!built.feature) return;
   const fc: FeatureCollection = {
     type: "FeatureCollection",
@@ -361,10 +587,18 @@ export async function refreshFlightPlanLayer(
 
   let id = existing;
   if (id) {
-    if (!options.select && terrainOn) {
+    // Attributes the user added to the line survive the rebuild.
+    const stored = useAppStore.getState().layers.find((l) => l.id === id);
+    built.feature.properties = {
+      ...stored?.geojson?.features?.[0]?.properties,
+      ...built.feature.properties,
+    };
+    const bodyChanged = flightPlansEqual(oldBodyPlan, plan);
+    if (!options.select && terrainOn && !bodyChanged) {
       keepSavedHeights(currentCoordinates(id), built.feature.geometry.coordinates, ground);
     }
     if (!options.select && sameLine(currentCoordinates(id), built.feature.geometry.coordinates)) {
+      oldBodyPlan = null;
       finishRefresh(id, select);
       return;
     }
@@ -379,6 +613,7 @@ export async function refreshFlightPlanLayer(
     useAppStore.getState().setLayerStyle(id, { ...PLAN_LAYER_STYLE });
   }
   lastWritten = { id, coordinates: built.feature.geometry.coordinates };
+  oldBodyPlan = null;
   if (writePending) stopRetryWatching();
   finishRefresh(id, select);
 }
@@ -389,7 +624,7 @@ export async function refreshFlightPlanLayer(
  * flight in progress.
  */
 function finishRefresh(id: string, select: boolean): void {
-  pendingSelect = false;
+  pendingSelect = null;
   if (select && getRouteAnimationSettings().layerId !== id) {
     setRouteAnimationSettings({ layerId: id, progress: 0, playing: false });
   }
@@ -464,6 +699,7 @@ function setMissing(value: boolean): void {
 
 function savePlan(app: GeoLibreAppAPI, plan: FlightPlan | null): void {
   setRouteAnimationSettings({ flightPlan: plan });
+  watchBody(app);
   if (plan) watchTerrain(app);
   else stopWatchingTerrain();
   refreshQuietly(app, { select: true });
@@ -478,15 +714,54 @@ function refreshQuietly(app: GeoLibreAppAPI, options: FlightPlanRefreshOptions):
 /**
  * The panel opened with a plan in the project: keep the plan fresh without
  * touching the user's route choice. A layer that already exists is left alone
- * (its saved heights are right); a missing one is built, not selected. Either
- * way the tool starts following the terrain so heights catch up once the DEM
- * loads.
+ * (its saved heights are right) unless it was measured on another body; a
+ * missing one is built, not selected. Either way the tool starts following the
+ * terrain so heights catch up once the DEM loads.
  */
 export function resumeFlightPlan(app: GeoLibreAppAPI): void {
   const plan = getRouteAnimationSettings().flightPlan;
   if (!plan) return;
+  watchBody(app);
   watchTerrain(app);
-  if (!findPlanLayer(app)) refreshQuietly(app, { select: false });
+  const existing = findPlanLayer(app);
+  if (!existing || !isPlanLine(existing, plan, getActiveMeanRadiusMeters())) {
+    refreshQuietly(app, { select: false });
+  }
+}
+
+/**
+ * True when the layer still holds nothing but the plan's line, as measured on
+ * any body: the user neither reshaped it nor drew in the layer.
+ */
+function isUntouched(id: string, plan: FlightPlan): boolean {
+  const stored = useAppStore.getState().layers.find((l) => l.id === id);
+  if (stored?.type === "geojson" && (stored.geojson?.features?.length ?? 0) > 1) return false;
+  return (
+    isPlanLine(id, plan, getActiveMeanRadiusMeters()) ||
+    ELLIPSOIDS.some((body) => isPlanLine(id, plan, meanRadiusMeters(body)))
+  );
+}
+
+/**
+ * True when the layer holds the plan's line on this body with heights that
+ * follow some ground, not the ones counted from sea level without terrain.
+ */
+function hasGroundHeights(id: string, plan: FlightPlan, radiusM: number): boolean {
+  if (flightPlansEqual(oldBodyPlan, plan) || !isPlanLine(id, plan, radiusM)) return false;
+  const noGround = flightPlanPath(plan, radiusM).map(() => null);
+  const { feature } = buildFlightPlanFeature(plan, noGround, radiusM);
+  return feature !== null && !sameLine(currentCoordinates(id), feature.geometry.coordinates);
+}
+
+/** True when the layer holds the plan's line exactly as a body of this radius gives it. */
+function isPlanLine(id: string, plan: FlightPlan, radiusM: number): boolean {
+  const line = currentCoordinates(id);
+  if (!line) return false;
+  const path = unwrapLongitudes(flightPlanPath(plan, radiusM));
+  return (
+    path.length === line.length &&
+    path.every(([lng, lat], i) => Math.hypot(lng - line[i][0], lat - line[i][1]) < 1e-6)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -495,6 +770,34 @@ export function resumeFlightPlan(app: GeoLibreAppAPI): void {
 
 /** Wait this long after the last terrain or DEM event before re-sampling. */
 const TERRAIN_REFRESH_DEBOUNCE_MS = 300;
+
+let bodyWatchApp: GeoLibreAppAPI | null = null;
+
+/**
+ * Build the plan again when the project moves to another body, whose radius
+ * changes every distance along the line. Lasts for the session and does nothing
+ * without a plan. Idempotent.
+ */
+function watchBody(app: GeoLibreAppAPI): void {
+  const watching = bodyWatchApp !== null;
+  bodyWatchApp = app;
+  if (watching) return;
+  let radiusM = getActiveMeanRadiusMeters();
+  useAppStore.subscribe(() => {
+    const next = getActiveMeanRadiusMeters();
+    if (next === radiusM) return;
+    radiusM = next;
+    const { flightPlan } = getRouteAnimationSettings();
+    oldBodyPlan = flightPlan;
+    // Later, so that a project opened on another body has replaced the plan by
+    // then: that plan comes with its own line.
+    setTimeout(() => {
+      if (!bodyWatchApp || !flightPlan) return;
+      if (!flightPlansEqual(getRouteAnimationSettings().flightPlan, flightPlan)) return;
+      refreshQuietly(bodyWatchApp, { select: false });
+    }, TERRAIN_REFRESH_DEBOUNCE_MS);
+  });
+}
 
 let stopWatch: (() => void) | null = null;
 /** Attaches or drops the DEM listener to match whether any point is still unresolved. */
@@ -609,7 +912,11 @@ export function addFlightPlanPoint(app: GeoLibreAppAPI, point: LngLat): void {
   // The plan keeps at most this many points, so a further click would vanish.
   if (base.points.length >= FLIGHT_PLAN_MAX_POINTS) return;
   const last = base.points[base.points.length - 1];
-  if (last && haversineMeters(last, point) < FLIGHT_PLAN_MIN_POINT_GAP_M) return;
+  if (
+    last &&
+    haversineMeters(last, point, getActiveMeanRadiusMeters()) < FLIGHT_PLAN_MIN_POINT_GAP_M
+  )
+    return;
   savePlan(app, { ...base, points: [...base.points, point] });
 }
 
@@ -731,7 +1038,8 @@ export function clearFlightPlan(app: GeoLibreAppAPI): void {
   lastWritten = null;
   groundMemo = null;
   coarseMemo = null;
-  pendingSelect = false;
+  pendingSelect = null;
+  cancelRemoteGround();
   stopRetryWatching();
   setMissing(false);
 }

@@ -1,7 +1,10 @@
 import {
+  canRankLayerFeatures,
+  getLayerFeatureCount,
   POPUP_IMAGE_HEIGHT_RANGE,
   POPUP_MAX_WIDTH_RANGE,
   popupFieldLabel,
+  popupRankOrder,
   useAppStore,
   validateMapExpression,
   visiblePopupFields,
@@ -10,13 +13,16 @@ import {
   type PopupDateFormat,
   type PopupFieldConfig,
   type PopupFieldKind,
+  type PopupRankOrder,
 } from "@geolibre/core";
 import { Button, Input, Label, Select } from "@geolibre/ui";
+import type { Feature } from "geojson";
 import { ChevronDown, ChevronUp, GripVertical, Plus, SquareFunction, Trash2 } from "lucide-react";
 import { useMemo, useState, type DragEvent as ReactDragEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
   getAttributePropertyNames,
+  getExpressionPreviewFeatures,
   standardExpressionVariables,
 } from "../../lib/expression-inputs";
 import { ExpressionBuilderDialog } from "../expressions/ExpressionBuilderDialog";
@@ -27,6 +33,7 @@ interface PopupSectionProps {
 
 const KINDS: PopupFieldKind[] = ["auto", "text", "number", "date", "link", "image"];
 const DATE_FORMATS: PopupDateFormat[] = ["date", "datetime", "time", "iso", "year"];
+const RANK_ORDERS: PopupRankOrder[] = ["highest", "lowest"];
 
 /** The kinds whose rendered value `formatPopupValue` wraps in prefix/suffix. */
 const AFFIX_KINDS = new Set<PopupFieldKind>(["text", "number", "date"]);
@@ -62,6 +69,9 @@ function formatForKind(
 
 /** Which expression slot the modal builder is editing, if any. */
 type BuilderTarget = "title" | "body";
+
+/** The builder's preview features while it is closed. */
+const NO_FEATURES: Feature[] = [];
 
 /**
  * Coerce the decimals input to what the formatter will actually honor: a whole
@@ -162,8 +172,31 @@ export function PopupSection({ layer }: PopupSectionProps) {
   const [builderTarget, setBuilderTarget] = useState<BuilderTarget | null>(null);
   const [draggedField, setDraggedField] = useState<string | null>(null);
 
-  const { metadata: layerMetadata, geojson: layerGeojson } = layer;
-  const features = useMemo(() => layerGeojson?.features ?? [], [layerGeojson]);
+  // The layer's features are in the store (`geojson`) or, for a large import,
+  // held out of it as a GeoArrow batch (`datasetId` / `geoarrow`). Everything
+  // below reads them through whichever of the three the layer carries.
+  const {
+    metadata: layerMetadata,
+    geojson: layerGeojson,
+    datasetId: layerDatasetId,
+    geoarrow: layerGeoarrow,
+  } = layer;
+
+  // The builder's preview features, read only while it is open: for a layer
+  // held out of the store they are copied out of its batch, and the section is
+  // on screen far more often than the builder is.
+  const builderOpen = builderTarget !== null;
+  const features = useMemo(
+    () =>
+      builderOpen
+        ? getExpressionPreviewFeatures({
+            geojson: layerGeojson,
+            datasetId: layerDatasetId,
+            geoarrow: layerGeoarrow,
+          })
+        : NO_FEATURES,
+    [builderOpen, layerGeojson, layerDatasetId, layerGeoarrow],
+  );
 
   // The fields an author may put in a popup: the layer's own attribute columns
   // minus anything fieldVisibility hides or excludes. Sampling the first
@@ -173,27 +206,40 @@ export function PopupSection({ layer }: PopupSectionProps) {
     const names = getAttributePropertyNames({
       metadata: layerMetadata,
       geojson: layerGeojson,
+      datasetId: layerDatasetId,
+      geoarrow: layerGeoarrow,
     });
     const asProperties = Object.fromEntries(names.map((name) => [name, null]));
     return visiblePopupFields(asProperties, layer.fieldVisibility);
-  }, [layerMetadata, layerGeojson, layer.fieldVisibility]);
+  }, [layerMetadata, layerGeojson, layerDatasetId, layerGeoarrow, layer.fieldVisibility]);
 
-  // Camera snapshot for the modal Expression Builder, taken per render of the
-  // (rarely-open) section rather than via a mapView subscription — see the
-  // equivalent comment in SelectByExpressionDialog.
-  const { zoom, variables } = useMemo(() => {
+  // Camera snapshot for the modal Expression Builder, taken when the builder
+  // opens (null while it is closed) rather than via a mapView subscription, so
+  // a pan or zoom between two openings is reflected in `zoom` and the `@map_*`
+  // values. See the equivalent comment in SelectByExpressionDialog.
+  const builderSnapshot = useMemo(() => {
+    if (!builderOpen) return null;
     const { zoom: mapZoom, center } = useAppStore.getState().mapView;
+    // The layer's own count, not the preview's: applying an expression writes
+    // this number in place of `@feature_count`, and the builder notes when its
+    // preview holds fewer features than this.
+    const count = getLayerFeatureCount({
+      geojson: layerGeojson,
+      datasetId: layerDatasetId,
+      geoarrow: layerGeoarrow,
+    });
     return {
       zoom: mapZoom,
+      featureCount: count,
       variables: standardExpressionVariables({
         projectName,
         layerName: layer.name,
-        featureCount: features.length,
+        featureCount: count,
         zoom: mapZoom,
         centerLat: center[1],
       }),
     };
-  }, [projectName, layer.name, features]);
+  }, [builderOpen, projectName, layer.name, layerGeojson, layerDatasetId, layerGeoarrow]);
 
   // Validated WITHOUT the `@` variable set, for the same reason as the
   // Attribute Form designer: the popup evaluates these at render time with no
@@ -248,6 +294,12 @@ export function PopupSection({ layer }: PopupSectionProps) {
         } else {
           delete merged.format;
         }
+        // Only a number field ranks, so a kind change away from it drops the
+        // rank the way it drops the number format. So does an order this
+        // version does not know (a hand-edited project): the control shows it
+        // as "No rank", and saving anything else would keep a key that reads
+        // as set and does nothing.
+        if (!popupRankOrder(merged)) delete merged.rank;
         return merged;
       }),
     });
@@ -595,6 +647,46 @@ export function PopupSection({ layer }: PopupSectionProps) {
                 </div>
               )}
 
+              {/* A value is ranked among the layer's own features. This
+                  section is only drawn for a layer that holds them, in the
+                  store or out of it, and a layer that loads by viewport
+                  holds only the ones in view, so the control never sits on a
+                  layer it cannot rank. */}
+              {config.kind === "number" && canRankLayerFeatures(layer) && (
+                <div className="space-y-1">
+                  <Label htmlFor={`popup-rank-${layer.id}-${config.field}`}>
+                    {t("style.popup.rank")}
+                  </Label>
+                  <Select
+                    id={`popup-rank-${layer.id}-${config.field}`}
+                    value={popupRankOrder(config) ?? ""}
+                    aria-describedby={
+                      popupRankOrder(config) ? `popup-rank-hint-${layer.id}-${index}` : undefined
+                    }
+                    onChange={(event) =>
+                      patchField(config.field, {
+                        rank: (event.target.value || undefined) as PopupRankOrder | undefined,
+                      })
+                    }
+                  >
+                    <option value="">{t("style.popup.rankOrders.off")}</option>
+                    {RANK_ORDERS.map((order) => (
+                      <option key={order} value={order}>
+                        {t(`style.popup.rankOrders.${order}`)}
+                      </option>
+                    ))}
+                  </Select>
+                  {popupRankOrder(config) ? (
+                    <p
+                      id={`popup-rank-hint-${layer.id}-${index}`}
+                      className="text-xs text-muted-foreground"
+                    >
+                      {t("style.popup.rankHint")}
+                    </p>
+                  ) : null}
+                </div>
+              )}
+
               {config.kind === "date" && (
                 <div className="space-y-1">
                   <Label htmlFor={`popup-dateformat-${layer.id}-${config.field}`}>
@@ -748,7 +840,7 @@ export function PopupSection({ layer }: PopupSectionProps) {
         )}
       </div>
 
-      {builderTarget && (
+      {builderTarget && builderSnapshot && (
         <ExpressionBuilderDialog
           open
           onOpenChange={(next) => {
@@ -764,9 +856,10 @@ export function PopupSection({ layer }: PopupSectionProps) {
             builderTarget === "title" ? titleSource : (popup?.bodyExpression ?? "")
           }
           features={features}
+          featureTotal={builderSnapshot.featureCount}
           fieldNames={fieldNames}
-          zoom={zoom}
-          variables={variables}
+          zoom={builderSnapshot.zoom}
+          variables={builderSnapshot.variables}
           onApply={(expression) =>
             patchPopup(
               builderTarget === "title"

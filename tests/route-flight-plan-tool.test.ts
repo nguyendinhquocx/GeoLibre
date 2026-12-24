@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it, mock } from "node:test";
-import { createEmptyProject, parseProject, serializeProject, useAppStore } from "@geolibre/core";
+import {
+  createEmptyProject,
+  parseProject,
+  serializeProject,
+  setActiveEllipsoidId,
+  useAppStore,
+} from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
 import {
   DEFAULT_ROUTE_ANIMATION_SETTINGS,
@@ -41,6 +47,8 @@ interface Stub {
   fire: (event: string, payload?: unknown) => void;
   queried: [number, number][];
   updates: number;
+  /** Zoom of the map: 12, where the DEM is detailed, unless a test changes it. */
+  zoom: number;
   extraIds: string[];
   /** Layer ids GeoEditor holds: writes to them are refused, as in the desktop host. */
   locked: Set<string>;
@@ -57,7 +65,13 @@ function makeStub(loose = false): Stub {
   let demState: "loaded" | "loading" | "none" = "loaded";
   let drawnWhere: ((p: [number, number]) => boolean) | null = null;
   let coarse: ((p: [number, number]) => number) | null = null;
-  const stub = { updates: 0, extraIds: [], queried: [], locked: new Set() } as unknown as Stub;
+  const stub = {
+    updates: 0,
+    zoom: 12,
+    extraIds: [],
+    queried: [],
+    locked: new Set(),
+  } as unknown as Stub;
   const toolListeners = new Set<(t: string | null) => void>();
   const sessionListeners = new Set<(c: { layerId: string; state: string }) => void>();
   const map = {
@@ -81,7 +95,7 @@ function makeStub(loose = false): Stub {
       if (drawn) return terrain(point);
       return coarse ? coarse(point) : 0;
     },
-    getZoom: () => 12,
+    getZoom: () => stub.zoom,
     terrain: {
       getElevationAndDEMStateForLngLat: (ll: { lng: number; lat: number }) => ({
         elevation: 0,
@@ -497,6 +511,92 @@ describe("flight plan click tool", () => {
     assert.ok(Math.max(...zs(onlyLayer(s))) > Math.max(...before) + 200, "written after");
   });
 
+  it("still writes a refused edit after a refresh that found no ground", async () => {
+    const s = setup();
+    s.setTerrain(() => 100);
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    finishFlightPlan();
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    // Moves the start of the ramp, so the layer no longer holds the plan's line.
+    updateFlightPlanOptions(s.app, { landingMeters: 2000 });
+    clearFlightPlanMemos(s);
+    s.setDemState("loading");
+    await refreshFlightPlanLayer(s.app, { select: false });
+    s.setDemState("loaded");
+    s.locked.delete(id);
+    s.endSession(id);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const lngs = (onlyLayer(s).features[0].geometry as { coordinates: number[][] }).coordinates.map(
+      (c) => c[0],
+    );
+    const rampStart = 0.1 * (1 - 2000 / ((0.1 * Math.PI * 6371008.8) / 180));
+    assert.ok(
+      lngs.some((lng) => Math.abs(lng - rampStart) < 1e-5),
+      "the longer landing was written",
+    );
+  });
+
+  it("does not select the route of another project for an edit refused in this one", async () => {
+    const s = setup();
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    finishFlightPlan();
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    updateFlightPlanOptions(s.app, { height: 400 });
+    s.locked.delete(id);
+    // Another project opens, with its own plan and no route chosen.
+    setRouteAnimationSettings({ flightPlan: { ...SAVED_PLAN, height: 900 }, layerId: null });
+    await refreshFlightPlanLayer(s.app, { select: false });
+    assert.equal(getRouteAnimationSettings().layerId, null);
+  });
+
+  it("stops waiting for the editor once no plan is left", async () => {
+    const s = setup();
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    finishFlightPlan();
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    updateFlightPlanOptions(s.app, { height: 400 });
+    s.locked.delete(id);
+    setRouteAnimationSettings({ flightPlan: null });
+    s.endSession(id);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    setRouteAnimationSettings({ flightPlan: { ...SAVED_PLAN, height: 900 } });
+    const updates = s.updates;
+    s.endSession(id);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(s.updates, updates, "a later edit session does not write the plan");
+  });
+
+  it("keeps attributes the user added to the plan line", async () => {
+    const s = setup();
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    finishFlightPlan();
+    const data = onlyLayer(s);
+    const id = useAppStore.getState().addGeoJsonLayer("Flight plan", {
+      ...data,
+      features: [
+        { ...data.features[0], properties: { ...data.features[0].properties, pilot: "A" } },
+      ],
+    });
+    s.layers.clear();
+    s.layers.set(id, data);
+    s.setTerrain(() => 300);
+    await refreshFlightPlanLayer(s.app, { select: false, resampleAll: true });
+    useAppStore.getState().removeLayer(id);
+    assert.ok(Math.max(...zs(onlyLayer(s))) > 400, "the heights follow the terrain");
+    assert.equal(onlyLayer(s).features[0].properties?.pilot, "A");
+  });
+
   it("addFlightPlanPoint works without a click and does nothing when not planning", () => {
     const s = setup();
     addFlightPlanPoint(s.app, [5, 5]);
@@ -504,6 +604,1066 @@ describe("flight plan click tool", () => {
     startFlightPlan(s.app);
     addFlightPlanPoint(s.app, [5, 5]);
     assert.equal(plan()?.points.length, 1);
+  });
+});
+
+describe("a plan line the user reshaped", () => {
+  it("stays when the terrain changes, until the plan is edited", async () => {
+    const s = setup();
+    s.setTerrain(() => 100);
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    finishFlightPlan();
+    const line = onlyLayer(s).features[0].geometry as { coordinates: number[][] };
+    line.coordinates[1][1] = 0.02;
+    const before = structuredClone(line.coordinates);
+    s.setTerrain(() => 300);
+    await refreshFlightPlanLayer(s.app, { select: false, resampleAll: true });
+    assert.deepEqual((onlyLayer(s).features[0].geometry as typeof line).coordinates, before);
+    updateFlightPlanOptions(s.app, { height: 200 });
+    assert.equal(Math.round(Math.max(...zs(onlyLayer(s)))), 500);
+  });
+});
+
+describe("body radius", () => {
+  const setBody = (ellipsoidId: string) => {
+    const { preferences, setPreferences } = useAppStore.getState();
+    setPreferences({ ...preferences, map: { ...preferences.map, ellipsoidId } });
+  };
+  /** Longitude where the landing ramp starts, 500 m before the end of a 0.1 degree line. */
+  const rampStart = (radiusM: number) => 0.1 * (1 - 500 / ((0.1 * Math.PI * radiusM) / 180));
+  const hasVertexAt = (s: Stub, lng: number) =>
+    (onlyLayer(s).features[0].geometry as { coordinates: number[][] }).coordinates.some(
+      (c) => Math.abs(c[0] - lng) < 1e-5,
+    );
+  const MOON_M = 1737400;
+  const EARTH_M = 6371008.8;
+
+  afterEach(() => {
+    mock.timers.reset();
+    setBody("earth");
+    setActiveEllipsoidId("earth");
+  });
+
+  it("rebuilds a finished plan when the project moves to another body", async () => {
+    const s = setup();
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    finishFlightPlan();
+    assert.ok(hasVertexAt(s, rampStart(EARTH_M)));
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.ok(hasVertexAt(s, rampStart(MOON_M)), "the ramp is 500 m long on the Moon");
+  });
+
+  it("rebuilds on reopening the panel a plan whose body changed while it was closed", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    await refreshFlightPlanLayer(s.app);
+    assert.ok(hasVertexAt(s, rampStart(EARTH_M)));
+    // Straight to the singleton: nothing in the store tells the tool about it.
+    setActiveEllipsoidId("moon");
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    assert.ok(hasVertexAt(s, rampStart(MOON_M)));
+  });
+
+  it("leaves a plan line the user reshaped as it is on reopening the panel", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    await refreshFlightPlanLayer(s.app);
+    const line = onlyLayer(s).features[0].geometry as { coordinates: number[][] };
+    line.coordinates[1][1] = 0.02;
+    const before = structuredClone(line.coordinates);
+    setActiveEllipsoidId("moon");
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    assert.deepEqual((onlyLayer(s).features[0].geometry as typeof line).coordinates, before);
+  });
+
+  it("rebuilds on reopening the panel a plan across the antimeridian", async () => {
+    const s = setup();
+    const points: [number, number][] = [
+      [179.95, 0],
+      [-179.95, 0],
+    ];
+    setRouteAnimationSettings({ flightPlan: { ...SAVED_PLAN, points } });
+    await refreshFlightPlanLayer(s.app);
+    setActiveEllipsoidId("moon");
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    assert.ok(hasVertexAt(s, 179.95 + rampStart(MOON_M)));
+  });
+
+  it("leaves a plan line the user reshaped as it is when the body changes", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    const line = onlyLayer(s).features[0].geometry as { coordinates: number[][] };
+    line.coordinates[1][1] = 0.02;
+    const before = structuredClone(line.coordinates);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.deepEqual((onlyLayer(s).features[0].geometry as typeof line).coordinates, before);
+  });
+
+  it("leaves a line reshaped in the edit session that held the layer when the body changed", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    const line = onlyLayer(s).features[0].geometry as { coordinates: number[][] };
+    line.coordinates[1][1] = 0.02;
+    const before = structuredClone(line.coordinates);
+    s.locked.delete(id);
+    s.endSession(id);
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.deepEqual((onlyLayer(s).features[0].geometry as typeof line).coordinates, before);
+  });
+
+  it("keeps the reshaped line too when the panel reopened during the edit session", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    await refreshFlightPlanLayer(s.app);
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    setActiveEllipsoidId("moon");
+    mock.timers.enable({ apis: ["setTimeout"] });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    // More terrain arrives while the editor still holds the layer.
+    await refreshFlightPlanLayer(s.app, { select: false });
+    const line = onlyLayer(s).features[0].geometry as { coordinates: number[][] };
+    line.coordinates[1][1] = 0.02;
+    const before = structuredClone(line.coordinates);
+    s.locked.delete(id);
+    s.endSession(id);
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.deepEqual((onlyLayer(s).features[0].geometry as typeof line).coordinates, before);
+  });
+
+  it("leaves a plan layer with other features drawn in it as it is", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    const [[own, built]] = [...s.layers];
+    const drawn = { ...built.features[0], properties: { name: "Landing site" } };
+    const edited = { ...built, features: [built.features[0], drawn] };
+    const id = useAppStore.getState().addGeoJsonLayer("Flight plan", edited);
+    s.layers.delete(own);
+    s.layers.set(id, edited);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const updates = s.updates;
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(s.updates, updates);
+    useAppStore.getState().removeLayer(id);
+  });
+
+  it("ends on the last body when it changes again before the ground arrives", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    await refreshFlightPlanLayer(s.app);
+    const app = {
+      ...s.app,
+      getMap: () => null,
+      getCesiumScene: () => ({
+        Cesium: {
+          Cartographic: { fromDegrees: () => ({}) },
+          sampleTerrainMostDetailed: async () => [],
+        },
+        viewer: { terrainProvider: {} },
+      }),
+    } as unknown as GeoLibreAppAPI;
+    resumeFlightPlan(app);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    mock.timers.tick(300);
+    setBody("mars");
+    mock.timers.tick(300);
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    assert.ok(hasVertexAt(s, rampStart(3389508)), "the ramp is 500 m long on Mars");
+  });
+
+  it("leaves a line reshaped while the ground of the new body was asked for", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    await refreshFlightPlanLayer(s.app);
+    let answer: ((heights: { height: number }[]) => void) | null = null;
+    const app = {
+      ...s.app,
+      getMap: () => null,
+      getCesiumScene: () => ({
+        Cesium: {
+          Cartographic: { fromDegrees: () => ({}) },
+          sampleTerrainMostDetailed: () =>
+            new Promise<{ height: number }[]>((resolve) => (answer = resolve)),
+        },
+        viewer: { terrainProvider: {} },
+      }),
+    } as unknown as GeoLibreAppAPI;
+    setActiveEllipsoidId("moon");
+    resumeFlightPlan(app);
+    const line = onlyLayer(s).features[0].geometry as { coordinates: number[][] };
+    line.coordinates[1][1] = 0.02;
+    const before = structuredClone(line.coordinates);
+    assert.ok(answer, "the ground was asked for before the line was reshaped");
+    (answer as (heights: { height: number }[]) => void)([]);
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    assert.deepEqual((onlyLayer(s).features[0].geometry as typeof line).coordinates, before);
+  });
+
+  it("leaves a reshaped line when the body changed while another write waited for the editor", async () => {
+    const s = setup();
+    s.setTerrain(() => 100);
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    s.setTerrain(() => 300);
+    await refreshFlightPlanLayer(s.app, { select: false, resampleAll: true });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    const line = onlyLayer(s).features[0].geometry as { coordinates: number[][] };
+    line.coordinates[1][1] = 0.02;
+    const before = structuredClone(line.coordinates);
+    s.locked.delete(id);
+    s.endSession(id);
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.deepEqual((onlyLayer(s).features[0].geometry as typeof line).coordinates, before);
+  });
+
+  it("does not remove a layer of a project opened with a one-point plan either", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    setRouteAnimationSettings({ flightPlan: { ...SAVED_PLAN, points: [[5, 5]] } });
+    s.locked.delete(id);
+    s.endSession(id);
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.ok(s.layers.has(id));
+  });
+
+  it("does not remove a layer of the project opened while a write waited for the editor", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    const id = [...s.layers.keys()][0];
+    s.locked.add(id);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    // A copy of the project has a layer of the same id, and no plan.
+    setRouteAnimationSettings({ flightPlan: null });
+    s.locked.delete(id);
+    s.endSession(id);
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.ok(s.layers.has(id));
+  });
+
+  it("does not carry ground samples of one body over to another", async () => {
+    const s = setup();
+    s.setTerrain(() => 5000);
+    // Short enough to have the same number of vertices on both bodies.
+    const points: [number, number][] = [
+      [0, 0],
+      [0.008, 0],
+    ];
+    setRouteAnimationSettings({
+      flightPlan: { ...SAVED_PLAN, points, takeoffMeters: 100, landingMeters: 100 },
+    });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    assert.ok(Math.max(...zs(onlyLayer(s))) > 5000);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    s.setTerrain(() => 200);
+    s.setDrawnWhere(([lng]) => lng < 0.004);
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(Math.max(...zs(onlyLayer(s))), 350);
+  });
+
+  it("does not bring back heights of the old body after a refresh that wrote nothing", async () => {
+    const s = setup();
+    s.setTerrain(() => 5000);
+    // Without ramps the line has the same vertices on both bodies.
+    const points: [number, number][] = [
+      [0, 0],
+      [0.004, 0],
+      [0.008, 0],
+    ];
+    setRouteAnimationSettings({
+      flightPlan: { ...SAVED_PLAN, points, takeoffMeters: 0, landingMeters: 0 },
+    });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    mock.timers.enable({ apis: ["setTimeout"] });
+    // The terrain of the Moon is not there yet when the body changes.
+    s.setTerrain(() => 200);
+    s.setDemState("loading");
+    setBody("moon");
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.ok(Math.max(...zs(onlyLayer(s))) > 5000, "nothing written yet");
+    s.setDemState("loaded");
+    s.setDrawnWhere(([lng]) => lng < 0.006);
+    await refreshFlightPlanLayer(s.app, { select: false });
+    assert.equal(Math.max(...zs(onlyLayer(s))), 350);
+  });
+
+  it("leaves the plan of a project opened on another body alone", async () => {
+    const s = setup();
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    resumeFlightPlan(s.app);
+    await Promise.resolve();
+    mock.timers.enable({ apis: ["setTimeout"] });
+    setBody("moon");
+    setRouteAnimationSettings({ flightPlan: { ...SAVED_PLAN, height: 900 } });
+    const updates = s.updates;
+    mock.timers.tick(1000);
+    await Promise.resolve();
+    assert.equal(s.updates, updates);
+  });
+
+  it("does not write a line measured on the old body after a late ground sample", async () => {
+    const s = setup();
+    mock.timers.enable({ apis: ["setTimeout"] });
+    let answer: ((heights: { height: number }[]) => void) | null = null;
+    const app = {
+      ...s.app,
+      getMap: () => null,
+      getCesiumScene: () => ({
+        Cesium: {
+          Cartographic: { fromDegrees: () => ({}) },
+          sampleTerrainMostDetailed: () =>
+            new Promise<{ height: number }[]>((resolve) => (answer = resolve)),
+        },
+        viewer: { terrainProvider: {} },
+      }),
+    } as unknown as GeoLibreAppAPI;
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN });
+    const pending = refreshFlightPlanLayer(app);
+    setBody("moon");
+    assert.ok(answer, "the ground was asked for before the body changed");
+    (answer as (heights: { height: number }[]) => void)([]);
+    await pending;
+    assert.equal(s.layers.size, 0);
+  });
+
+  it("does not select a plan reopened after its edit was superseded by another project", async () => {
+    const s = setup();
+    let answer: ((heights: { height: number }[]) => void) | null = null;
+    const app = {
+      ...s.app,
+      getMap: () => null,
+      getCesiumScene: () => ({
+        Cesium: {
+          Cartographic: { fromDegrees: () => ({}) },
+          sampleTerrainMostDetailed: () =>
+            new Promise<{ height: number }[]>((resolve) => (answer = resolve)),
+        },
+        viewer: { terrainProvider: {} },
+      }),
+    } as unknown as GeoLibreAppAPI;
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN, layerId: null });
+    const pending = refreshFlightPlanLayer(app);
+    // Another project opens while the edit's ground sample is pending.
+    setRouteAnimationSettings({ flightPlan: { ...SAVED_PLAN, height: 900 } });
+    assert.ok(answer, "the ground was asked for before the project changed");
+    (answer as (heights: { height: number }[]) => void)([]);
+    await pending;
+    // The first project opens again: its line is built, not chosen as the route.
+    setRouteAnimationSettings({ flightPlan: SAVED_PLAN, layerId: null });
+    await refreshFlightPlanLayer(s.app, { select: false });
+    assert.equal(s.layers.size, 1);
+    assert.equal(getRouteAnimationSettings().layerId, null);
+  });
+
+  it("builds the line on the active body's surface", () => {
+    setActiveEllipsoidId("moon");
+    const s = setup();
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    const coords = (onlyLayer(s).features[0].geometry as { coordinates: number[][] }).coordinates;
+    const moonLength = (0.1 * Math.PI * 1737400) / 180;
+    // The landing ramp starts 500 m from the end on the Moon, which is a vertex of the line.
+    const rampStart = 0.1 * (1 - 500 / moonLength);
+    const vertex = coords.find((c) => Math.abs(c[0] - rampStart) < 1e-4);
+    assert.ok(vertex, "a vertex where the landing ramp starts");
+    assert.ok(vertex[2] >= 140, `ramp starts at ${vertex[2]}`);
+  });
+});
+
+describe("a plan made zoomed out", () => {
+  const REAL_M = 2200;
+  const sourceLoaded = { sourceId: "dem", isSourceLoaded: true };
+  /** Answer elevation requests with one height, or fail them; returns the requested URLs. */
+  function serveElevation(height: number | null): string[] {
+    const urls: string[] = [];
+    mock.method(globalThis, "fetch", async (url: string) => {
+      urls.push(url);
+      if (height === null) throw new Error("offline");
+      return new Response(JSON.stringify({ elevation: Array(pointsAsked(url)).fill(height) }));
+    });
+    return urls;
+  }
+  /** Hold every elevation request until the test answers it with one height. */
+  function holdElevation() {
+    const asks: {
+      url: string;
+      signal: AbortSignal;
+      answer: (height: number) => void;
+      fail: () => void;
+    }[] = [];
+    mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+      const signal = init!.signal!;
+      return new Promise((resolve, reject) => {
+        const answer = (height: number) =>
+          resolve(
+            new Response(JSON.stringify({ elevation: Array(pointsAsked(url)).fill(height) })),
+          );
+        const fail = () => resolve(new Response("", { status: 503 }));
+        asks.push({ url, signal, answer, fail });
+        signal.addEventListener("abort", () => reject(signal.reason));
+      });
+    });
+    return asks;
+  }
+  /** Let the timers of the tool run, then the promises behind them. */
+  async function settle(ms: number): Promise<void> {
+    for (let passed = 0; passed < ms; passed += 100) {
+      mock.timers.tick(Math.min(100, ms - passed));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+  function planAt(zoom: number, to = 0.1): Stub {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const s = setup(true);
+    s.zoom = zoom;
+    // A tile of a small zoom averages the ridges and valleys around.
+    s.setTerrain(() => 3400);
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(to, 0);
+    return s;
+  }
+  const top = (s: Stub) => Math.round(Math.max(...zs(onlyLayer(s))));
+  const pointsAsked = (url: string) => new URL(url).searchParams.get("latitude")!.split(",").length;
+
+  afterEach(() => {
+    // Run what is still waiting: a timer left over would upset the mocked ones of the next test.
+    if (current) clearFlightPlan(current.app);
+    mock.timers.tick(5000);
+    mock.restoreAll();
+    mock.timers.reset();
+    setActiveEllipsoidId("earth");
+  });
+
+  it("takes the ground from the elevation service, once for a run of clicks", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5);
+    assert.equal(top(s), 3400 + 150, "the map's coarse ground until the answer is there");
+    s.click(0.2, 0);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+    assert.equal(zs(onlyLayer(s))[0], REAL_M);
+    assert.equal(urls.length, 1);
+    assert.ok(urls[0].startsWith("https://api.open-meteo.com/"));
+  });
+
+  it("follows the detailed terrain once the map is zoomed in, when the service does not answer", async () => {
+    serveElevation(null);
+    const s = planAt(5);
+    await settle(2000);
+    assert.equal(top(s), 3400 + 150);
+    s.zoom = 13;
+    s.setTerrain(() => REAL_M);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(400);
+    assert.equal(top(s), REAL_M + 150);
+  });
+
+  it("asks when terrain is switched on after the plan was made, and follows the map meanwhile", async () => {
+    const urls = serveElevation(REAL_M);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const s = setup();
+    s.zoom = 5;
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    await settle(2000);
+    assert.equal(top(s), 150);
+    assert.equal(urls.length, 0, "no terrain, so heights stay above sea level");
+    s.setTerrain(() => 3400);
+    s.fire("terrain");
+    await settle(400);
+    s.fire("terrain");
+    await settle(301);
+    assert.equal(top(s), 3400 + 150);
+    await settle(1000);
+    assert.equal(top(s), REAL_M + 150);
+    await settle(5000);
+    assert.equal(urls.length, 1);
+  });
+
+  it("asks nothing for a plan made zoomed in, or on another body", async () => {
+    const urls = serveElevation(REAL_M);
+    planAt(12);
+    await settle(2000);
+    clearFlightPlan(current!.app);
+    mock.timers.reset();
+    setActiveEllipsoidId("moon");
+    planAt(5);
+    await settle(2000);
+    assert.equal(urls.length, 0);
+  });
+
+  it("asks once the project moves from another body to the Earth", async () => {
+    const setBody = (ellipsoidId: string) => {
+      const { preferences, setPreferences } = useAppStore.getState();
+      setPreferences({ ...preferences, map: { ...preferences.map, ellipsoidId } });
+    };
+    const urls = serveElevation(REAL_M);
+    setBody("moon");
+    const s = planAt(5);
+    await settle(2000);
+    assert.equal(urls.length, 0);
+    setBody("earth");
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+    assert.equal(urls.length, 1);
+  });
+
+  it("drops an answer for the Earth when the project has moved to another body since", async () => {
+    let answer: ((response: Response) => void) | null = null;
+    mock.method(globalThis, "fetch", () => new Promise((resolve) => (answer = resolve)));
+    // Short enough to have the same number of vertices on both bodies.
+    const s = planAt(5, 0.008);
+    await settle(2000);
+    const count = zs(onlyLayer(s)).length;
+    setActiveEllipsoidId("moon");
+    answer!(new Response(JSON.stringify({ elevation: Array(count).fill(REAL_M) })));
+    await settle(1);
+    assert.equal(top(s), 3400 + 150);
+  });
+
+  it("drops an answer for a plan that has changed since", async () => {
+    const answers: ((response: Response) => void)[] = [];
+    mock.method(globalThis, "fetch", () => new Promise((resolve) => answers.push(resolve)));
+    const s = planAt(5);
+    await settle(2000);
+    assert.equal(answers.length, 1);
+    const points = (onlyLayer(s).features[0].geometry as { coordinates: number[][] }).coordinates;
+    s.click(0.12, 0);
+    answers[0](new Response(JSON.stringify({ elevation: points.map(() => REAL_M) })));
+    await settle(1);
+    assert.equal(top(s), 3400 + 150);
+  });
+
+  it("keeps the answer on its way when only the heights are edited", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    await settle(2000);
+    for (const edit of [
+      { height: 200 },
+      { mode: "msl" },
+      { mode: "agl" },
+      { height: 300 },
+    ] as const) {
+      updateFlightPlanOptions(s.app, edit);
+      await settle(1000);
+    }
+    s.fire("sourcedata", sourceLoaded);
+    await settle(2000);
+    assert.equal(asks[0].signal.aborted, false);
+    assert.equal(asks.length, 1);
+    asks[0].answer(REAL_M);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 300);
+    assert.equal(asks.length, 1);
+  });
+
+  it("asks only for the new corners when the stretches are edited before the answer", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    await settle(2000);
+    const segments = [3300, 5000].map((lengthMeters) => ({ lengthMeters, height: 150 }));
+    updateFlightPlanOptions(s.app, { segments });
+    updateFlightPlanOptions(s.app, { transitionMeters: 350 });
+    await settle(2000);
+    assert.equal(asks.length, 1);
+    asks[0].answer(REAL_M);
+    await settle(2000);
+    assert.equal(asks.length, 2);
+    const total = zs(onlyLayer(s)).length;
+    assert.ok(pointsAsked(asks[1].url) < total / 2, `${pointsAsked(asks[1].url)} of ${total}`);
+    asks[1].answer(REAL_M);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+    assert.equal(asks.length, 2);
+  });
+
+  it("asks for the moved corners when the request they were waiting for fails", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    await settle(2000);
+    updateFlightPlanOptions(s.app, { transitionMeters: 350, takeoffMeters: 700 });
+    await settle(2000);
+    assert.equal(asks.length, 1);
+    asks[0].fail();
+    await settle(2000);
+    assert.equal(asks.length, 2);
+    asks[1].answer(REAL_M);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+    // The same corners again: a service that is down is not asked on every event.
+    updateFlightPlanOptions(s.app, { takeoffMeters: 900 });
+    await settle(2000);
+    assert.equal(asks.length, 3);
+    asks[2].fail();
+    s.fire("sourcedata", sourceLoaded);
+    await settle(2000);
+    assert.equal(asks.length, 3);
+  });
+
+  it("takes the answer for the ground off screen when the height is edited zoomed in", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    await settle(2000);
+    s.zoom = 13;
+    s.setTerrain(() => 2300);
+    s.setDrawnWhere(([lng]) => lng < 0.05);
+    s.setCoarse(() => 3400);
+    updateFlightPlanOptions(s.app, { height: 300 });
+    asks[0].answer(REAL_M);
+    await settle(1);
+    const line = zs(onlyLayer(s));
+    assert.equal(line[0], 2300);
+    assert.equal(line[line.length - 1], REAL_M);
+    // The rest of the detailed terrain comes on screen: it is better than the answer.
+    s.setDrawnWhere(() => true);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(1000);
+    assert.equal(zs(onlyLayer(s)).at(-1), 2300);
+  });
+
+  it("takes the answer when the panel closes after a height edit", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    await settle(2000);
+    updateFlightPlanOptions(s.app, { height: 300 });
+    clearFlightPlanMemos(s);
+    asks[0].answer(REAL_M);
+    await settle(1);
+    assert.equal(top(s), REAL_M + 300);
+  });
+
+  it("asks again when a point is moved or removed before the answer", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    s.click(0.2, 0);
+    await settle(2000);
+    const [a, b, c] = plan()!.points;
+    setRouteAnimationSettings({ flightPlan: { ...plan()!, points: [a, [b[0], 0.01], c] } });
+    await refreshFlightPlanLayer(s.app);
+    assert.equal(asks[0].signal.aborted, true);
+    await settle(2000);
+    assert.equal(asks.length, 2);
+    removeLastFlightPlanPoint(s.app);
+    assert.equal(asks[1].signal.aborted, true);
+    await settle(2000);
+    assert.equal(asks.length, 3);
+    asks[2].answer(REAL_M);
+    await settle(1);
+    assert.equal(top(s), REAL_M + 150);
+  });
+
+  it("still cancels when the body or the terrain changed before a height edit", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    await settle(2000);
+    s.setTerrain(null);
+    updateFlightPlanOptions(s.app, { height: 200 });
+    assert.equal(asks[0].signal.aborted, true, "terrain off");
+    s.setTerrain(() => 3400);
+    updateFlightPlanOptions(s.app, { height: 300 });
+    await settle(2000);
+    assert.equal(asks.length, 2);
+    setActiveEllipsoidId("moon");
+    updateFlightPlanOptions(s.app, { height: 400 });
+    assert.equal(asks[1].signal.aborted, true, "another body");
+    await settle(2000);
+    assert.equal(asks.length, 2);
+  });
+
+  it("does not write the answer when a project with the same points and other heights is opened", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    await settle(2000);
+    const [id, saved] = [...s.layers][0];
+    restoreRouteAnimation(s.app, {
+      open: true,
+      layerId: id,
+      flightPlan: { ...plan(), height: 90 },
+    });
+    resumeFlightPlan(s.app);
+    asks[0].answer(REAL_M);
+    await settle(400);
+    assert.equal(s.layers.get(id), saved, "not written");
+  });
+
+  it("keeps the answer for a point passed twice when only one of the two is answered", async () => {
+    const asks = holdElevation();
+    const s = planAt(5);
+    // Out and back: the start is in the first request and again in the last.
+    s.click(1, 0);
+    s.click(0, 0);
+    await settle(2000);
+    assert.ok(asks.length > 1, "more than one request");
+    asks[0].answer(REAL_M);
+    asks.slice(1).forEach((ask) => ask.fail());
+    await settle(400);
+    const line = zs(onlyLayer(s));
+    assert.equal(line[0], REAL_M);
+    assert.equal(line.at(-1), REAL_M);
+  });
+
+  it("cancels the requests of an ask an edit has made useless", async () => {
+    const signals: AbortSignal[] = [];
+    mock.method(globalThis, "fetch", (_url: string, init?: RequestInit) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      return new Promise((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason)),
+      );
+    });
+    const s = planAt(5);
+    await settle(2000);
+    assert.equal(signals.length, 1);
+    s.click(0.12, 0);
+    await settle(2000);
+    assert.equal(signals.length, 2);
+    assert.equal(signals[0].aborted, true);
+    assert.equal(signals[1].aborted, false);
+    clearFlightPlan(s.app);
+    await settle(2000);
+    assert.equal(signals[1].aborted, true);
+  });
+
+  it("keeps the timeout of each request when it can cancel them", async () => {
+    const signals: AbortSignal[] = [];
+    mock.method(globalThis, "fetch", (_url: string, init?: RequestInit) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      return new Promise((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason)),
+      );
+    });
+    const s = planAt(5);
+    await settle(2000);
+    assert.equal(signals.length, 1);
+    await settle(16000);
+    assert.equal(signals[0].aborted, true, "timed out");
+    assert.equal(top(s), 3400 + 150);
+  });
+
+  it("asks nothing when the map is zoomed in before the request goes out", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5);
+    s.zoom = 12;
+    await settle(2000);
+    assert.equal(urls.length, 0);
+  });
+
+  it("cancels the ask when undo leaves a single point", async () => {
+    const signals: AbortSignal[] = [];
+    mock.method(globalThis, "fetch", (_url: string, init?: RequestInit) => {
+      signals.push(init!.signal!);
+      return new Promise(() => {});
+    });
+    const s = planAt(5);
+    await settle(2000);
+    assert.equal(signals.length, 1);
+    removeLastFlightPlanPoint(s.app);
+    assert.equal(signals[0].aborted, true);
+  });
+
+  it("does not bring back the ground of the terrain before a change", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(12);
+    await settle(2000);
+    assert.equal(top(s), 3400 + 150);
+    s.zoom = 5;
+    s.setTerrain(() => 1000);
+    await refreshFlightPlanLayer(s.app, { select: false, resampleAll: true });
+    s.fire("sourcedata", sourceLoaded);
+    await settle(2000);
+    assert.equal(urls.length, 1);
+    assert.equal(top(s), REAL_M + 150);
+  });
+
+  it("keeps the ground it has when only the height is edited", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5);
+    await settle(2000);
+    updateFlightPlanOptions(s.app, { height: 300 });
+    assert.equal(top(s), REAL_M + 300);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 300);
+    assert.equal(urls.length, 1);
+  });
+
+  it("asks only for the new ground when a point is added", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5);
+    await settle(2000);
+    s.click(0.12, 0);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+    assert.equal(urls.length, 2);
+    assert.ok(pointsAsked(urls[1]) < pointsAsked(urls[0]), `${urls.map(pointsAsked)}`);
+  });
+
+  it("keeps the ground it has off screen when the plan is edited zoomed in", async () => {
+    serveElevation(REAL_M);
+    const s = planAt(5);
+    await settle(2000);
+    s.zoom = 13;
+    s.setTerrain(() => REAL_M);
+    s.setDrawnWhere(([lng]) => lng < 0.05);
+    s.setCoarse(() => 3400);
+    updateFlightPlanOptions(s.app, { height: 200 });
+    updateFlightPlanOptions(s.app, { height: 300 });
+    assert.equal(top(s), REAL_M + 300);
+    s.zoom = 5;
+    s.setTerrain(() => 3400);
+    s.setDrawnWhere(null);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(400);
+    assert.equal(top(s), REAL_M + 300, "and does not trade it for coarse ground on zooming out");
+  });
+
+  it("asks once for the ground that was off screen in a plan made zoomed in", async () => {
+    const urls = serveElevation(REAL_M);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const s = setup(true);
+    s.setTerrain(() => REAL_M);
+    s.setDrawnWhere(([lng]) => lng < 0.05);
+    s.setCoarse(() => 3400);
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    await settle(2000);
+    assert.equal(top(s), 3400 + 150);
+    assert.equal(urls.length, 0);
+    s.zoom = 5;
+    s.setTerrain(() => 3400);
+    s.setDrawnWhere(null);
+    for (let i = 0; i < 3; i += 1) {
+      s.fire("sourcedata", sourceLoaded);
+      await settle(400);
+    }
+    await settle(1000);
+    assert.equal(top(s), REAL_M + 150);
+    assert.equal(urls.length, 1);
+  });
+
+  it("asks nothing once the plan is cleared", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5);
+    clearFlightPlan(s.app);
+    await settle(2000);
+    assert.equal(urls.length, 0);
+  });
+
+  it("asks nothing for a path of more than 1000 points", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5, 12);
+    await settle(2000);
+    assert.equal(top(s), 3400 + 150);
+    assert.equal(urls.length, 0);
+  });
+
+  it("still takes the answer when the panel closes while it waits", async () => {
+    serveElevation(REAL_M);
+    const s = planAt(5);
+    clearFlightPlanMemos(s);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+  });
+
+  it("keeps the ground of the whole plan when the panel closes after a point was added", async () => {
+    serveElevation(REAL_M);
+    const s = planAt(5);
+    await settle(2000);
+    s.click(0.2, 0);
+    clearFlightPlanMemos(s);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+  });
+
+  it("keeps the saved heights when the project is opened again zoomed out", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5);
+    await settle(2000);
+    clearFlightPlanMemos(s);
+    resumeFlightPlan(s.app);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+    s.fire("terrain");
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+    assert.equal(urls.length, 1);
+    s.zoom = 13;
+    s.setTerrain(() => 2300);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(400);
+    assert.equal(top(s), 2300 + 150);
+  });
+
+  /** Open a project with the same plan 1 degree further east, `lower` m lower than the open one. */
+  function openOtherProject(s: Stub, lower: number): { id: string; geojson: FeatureCollection } {
+    const [feature] = onlyLayer(s).features;
+    const { coordinates } = feature.geometry as { coordinates: number[][] };
+    const moved = coordinates.map(([lng, lat, z]) => [lng + 1, lat, z - lower]);
+    const geojson = {
+      ...onlyLayer(s),
+      features: [{ ...feature, geometry: { type: "LineString", coordinates: moved } }],
+    } as FeatureCollection;
+    s.layers.clear();
+    const id = useAppStore.getState().addGeoJsonLayer("Flight plan", geojson);
+    s.layers.set(id, geojson);
+    const points = plan()!.points.map(([lng, lat]) => [lng + 1, lat]);
+    restoreRouteAnimation(s.app, { open: true, layerId: id, flightPlan: { ...plan(), points } });
+    resumeFlightPlan(s.app);
+    return { id, geojson };
+  }
+
+  it("keeps the saved heights of another project opened zoomed out", async () => {
+    const urls = serveElevation(null);
+    const s = planAt(5);
+    await settle(2000);
+    const { id, geojson } = openOtherProject(s, 700);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(2000);
+    useAppStore.getState().removeLayer(id);
+    assert.equal(s.layers.get(id), geojson, "not written");
+    assert.equal(urls.length, 1);
+  });
+
+  it("asks for a plan without ground in another project opened zoomed out", async () => {
+    const urls = serveElevation(null);
+    const s = planAt(5);
+    await settle(2000);
+    const { id } = openOtherProject(s, 3400);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(2000);
+    useAppStore.getState().removeLayer(id);
+    assert.equal(top(s), 3400 + 150);
+    assert.equal(urls.length, 2);
+  });
+
+  it("finds the ground of a saved plan that has none when terrain is switched on", async () => {
+    serveElevation(REAL_M);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const s = setup(true);
+    s.zoom = 5;
+    startFlightPlan(s.app);
+    s.click(0, 0);
+    s.click(0.1, 0);
+    clearFlightPlanMemos(s);
+    resumeFlightPlan(s.app);
+    s.setTerrain(() => 3400);
+    s.fire("terrain");
+    await settle(301);
+    assert.equal(top(s), 3400 + 150);
+    await settle(1000);
+    assert.equal(top(s), REAL_M + 150);
+  });
+
+  it("asks for a missing plan layer that is built again on opening the panel", async () => {
+    serveElevation(REAL_M);
+    const s = planAt(5);
+    await settle(2000);
+    s.layers.clear();
+    clearFlightPlanMemos(s);
+    resumeFlightPlan(s.app);
+    await settle(2000);
+    assert.equal(top(s), REAL_M + 150);
+  });
+
+  it("does not trade the ground of a closer zoom for a coarser one without the service", async () => {
+    serveElevation(null);
+    const s = planAt(9);
+    await settle(2000);
+    s.zoom = 4;
+    s.setTerrain(() => 1000);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(400);
+    assert.equal(top(s), 3400 + 150);
+    s.zoom = 10;
+    s.setTerrain(() => 2500);
+    s.fire("sourcedata", sourceLoaded);
+    await settle(400);
+    assert.equal(top(s), 2500 + 150);
+  });
+
+  it("keeps the heights when terrain goes off before the answer, with the panel closed", async () => {
+    let answer: ((response: Response) => void) | null = null;
+    mock.method(globalThis, "fetch", () => new Promise((resolve) => (answer = resolve)));
+    const s = planAt(5);
+    await settle(1000);
+    clearFlightPlanMemos(s);
+    s.setTerrain(null);
+    const count = zs(onlyLayer(s)).length;
+    answer!(new Response(JSON.stringify({ elevation: Array(count).fill(REAL_M) })));
+    await settle(400);
+    assert.equal(top(s), 3400 + 150);
+  });
+
+  it("asks nothing when terrain is switched off before the request", async () => {
+    const urls = serveElevation(REAL_M);
+    const s = planAt(5);
+    s.setTerrain(null);
+    s.fire("terrain");
+    await settle(2000);
+    assert.equal(top(s), 150);
+    assert.equal(urls.length, 0);
   });
 });
 

@@ -285,6 +285,14 @@ The cast hides upstream changes from TypeScript. After either deck.gl package is
 bumped, run `tests/arcgis-control-adapters.test.ts` and confirm the overlay still
 exposes `_props` with the initial `DeckProps` object.
 
+`followMapProjection` (`packages/plugins/src/plugins/shared-deck-overlay.ts`)
+calls `MapboxOverlay.setProps({})` when the map switches between the globe and
+the flat map, so that deck.gl picks its view again: MapLibre's `setProjection`
+fires no `styledata`, the only map event on which an interleaved overlay looks up
+the projection. `tests/shared-deck-overlay-projection.test.ts` runs the real
+overlay and fails if empty props stop doing that. Once a deck.gl release follows
+`projectiontransition` itself (visgl/deck.gl#11549), the helper can go.
+
 ### `@deck.gl/core` and `@deck.gl/layers` — small city models drawn in meters
 
 `packages/plugins/src/plugins/deckgl-viz/local-frame.ts` inverts how deck.gl
@@ -295,6 +303,40 @@ created. After bumping deck.gl, run `tests/city-local-frame.test.ts`: it places
 offsets with `addMetersToLngLat` and imports the unexported
 `@deck.gl/layers/dist/solid-polygon-layer/polygon.js`, so a moved file fails it
 at the import.
+
+### `@deck.gl/core` and `@deck.gl/layers` — large layers on the globe
+
+`getGlobeSurfaceExtension` (`packages/plugins/src/plugins/shared-deck-overlay.ts`)
+adds GLSL to the deck.gl layers that draw files of more than 50,000 features.
+MapLibre writes the globe's surface into the depth buffer, and deck.gl features
+on the ground tie with it, so many of them went missing below zoom 12. The GLSL
+reads names from deck.gl's `project` shader module and the position each layer
+passes to `DECKGL_FILTER_GL_POSITION`. If one is renamed, the shader no longer
+compiles and these layers draw nothing.
+
+The layers take the front half of the depth range, so on the globe below zoom 12
+nothing written at its true depth can hide them. They write no depth there, or
+they would hide the 3D blocks and deck.gl models drawn above them. The extension
+turns that off in its `draw` hook, so deck.gl has to call the hook after it sets
+the parameters of a layer's models, and before it draws them.
+
+After bumping deck.gl, run `tests/upstream-contracts.test.ts`, which looks for
+those names, `tests/geoarrow-deck-layer.test.ts`, which has deck.gl call the
+hook, and `e2e/large-layer-globe.spec.ts`, which draws such layers. CI runs the
+last one every night, and on a pull request only with the `full-e2e` label. To
+see whether upstream has fixed this, drop the extension and compare zoom 7 to 12
+on the globe on a real graphics card: the software renderer the browser tests
+use only lost features above zoom 11.
+
+### `@deck.gl/mesh-layers` and `@luma.gl/webgl` — aircraft model hand-over
+
+`maplibre-route-animation.ts` keeps a simple mesh on the map until deck.gl can
+draw the detailed aircraft. It learns that from three things: `ScenegraphLayer`
+calls its `onFirstDraw` prop on the first draw after a model has loaded,
+`getModels()` returns the layer's `state.models`, which is emptied when the layer
+is dropped, and each model's `pipeline.linkStatus` ends at `success`. If one of
+them changes, the mesh stays drawn over the detailed model.
+`tests/upstream-contracts.test.ts` looks for them in the published packages.
 
 ### `@loaders.gl/tiles` (via `@deck.gl/geo-layers`) — tile cache cap
 
@@ -608,6 +650,13 @@ it after a bump with
 
 ### `maplibre-gl-lidar` (`packages/plugins/package.json`) — half checked by the compiler
 
+`watchLidarTileOpens` (`packages/plugins/src/plugins/lidar-tiles.ts`) wraps the
+control's private `_openTile(setId, tileId, tile, pointBudget)` to report tiles
+of a tile set that fail to open, because the `loaderror` event names neither the
+set nor the tile. A rename or a new argument order costs the warning, silently.
+`tests/upstream-contracts.test.ts` checks the method still exists; check its
+arguments on a bump.
+
 The space-effects engine raises the MapLibre canvas to `z-index: 4` so its
 starfield canvases can sit underneath. That package renders point clouds into an
 **overlaid** deck.gl canvas which it parks in the canvas container, directly
@@ -666,8 +715,8 @@ maplibre-gl-lidar's `nodeRanges` index points within a node.
 The `?data=` LiDAR deep link leans on two more things the compiler cannot see.
 `isStreamedLidarUrl` (`apps/geolibre-desktop/src/lib/data-url.ts`) copies the
 package's exported `isStreamedPointCloudUrl` (0.22.0 and later), which
-`LidarControl.loadPointCloud` routes through (an `/ept.json` suffix or a
-`.copc.` in an http(s) URL streams; anything else downloads whole), so that only
+`LidarControl.loadPointCloud` routes through (an `/ept.json` suffix, a
+`.vpc` file or a `.copc.` in an http(s) URL streams; anything else downloads whole), so that only
 whole downloads get the size check. It stays a copy to keep the lidar chunk off
 the startup path. If upstream changes that routing, update the copy, or a
 streamed file gets a needless size check and a downloaded one skips it. Note
@@ -1774,7 +1823,7 @@ render when a deployment configures one.
 | --------------------- | ------------------------- | ----------------- |
 | `rawBytes`            | 3 MiB, minified           | ~2.2 MB           |
 | `gzipBytes`           | 900 KiB, gzip level 9     | ~680 kB           |
-| `firstView.rawBytes`  | 11.75 MiB, minified       | ~11.6 MiB         |
+| `firstView.rawBytes`  | 11.5 MiB, minified        | ~11.4 MiB         |
 | `firstView.gzipBytes` | 3.75 MiB, gzip level 9    | ~3.63 MiB         |
 
 The first-view budgets are the measured size rounded up to the next quarter

@@ -1,16 +1,27 @@
-import { geojsonHasZCoordinates, styleValue, useAppStore } from "@geolibre/core";
+import {
+  geojsonHasZCoordinates,
+  getEllipsoid,
+  meanRadiusMeters,
+  styleValue,
+  useAppStore,
+} from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import {
-  DEFAULT_ROUTE_ANIMATION_SETTINGS,
   ROUTE_ANIM_SPEED_MAX,
   ROUTE_ANIM_SPEED_MIN,
+  ROUTE_CAMERA_VIEWS,
   ROUTE_FOLLOW_PITCH_MAX,
   ROUTE_FOLLOW_PITCH_MIN,
   ROUTE_FOLLOW_ZOOM_MAX,
   ROUTE_FOLLOW_ZOOM_MIN,
   ROUTE_MARKER_STYLES,
+  ROUTE_VIDEO_FRAME_RATES,
+  ROUTE_VIDEO_PRESETS,
   RouteVideoUnsupportedError,
   type RouteAnimationSettings,
+  type RouteCameraView,
+  type RouteVideoFrameRate,
+  type RouteVideoPreset,
   closeRouteAnimationPanel,
   getRouteAnimationApp,
   getRouteAnimationDurationSeconds,
@@ -134,6 +145,17 @@ function sizeFromSlider(position: number): number {
   return clamp(size, ROUTE_MODEL_SCALE_MIN, ROUTE_MODEL_SCALE_MAX);
 }
 
+/** The catalog label of each follow-camera view. */
+const CAMERA_VIEW_LABEL_KEYS = {
+  chase: "toolbar.routeAnimation.viewChase",
+  birdseye: "toolbar.routeAnimation.viewBirdseye",
+  left: "toolbar.routeAnimation.viewLeft",
+  right: "toolbar.routeAnimation.viewRight",
+  front: "toolbar.routeAnimation.viewFront",
+  orbit: "toolbar.routeAnimation.viewOrbit",
+  pilot: "toolbar.routeAnimation.viewPilot",
+} as const satisfies Record<RouteCameraView, string>;
+
 /** Nose directions a custom model can be turned to, in degrees clockwise from the route direction. */
 const NOSE_DIRECTIONS = [0, 90, 180, 270] as const;
 
@@ -161,14 +183,6 @@ function isSavableModelUrl(url: string): boolean {
 
 /** Whether a link has a scheme we can't load (so the panel should say so). */
 const HAS_SCHEME = /^\s*[a-z][a-z0-9+.-]*:/i;
-
-/** True for a speed the panel itself would set: the app default or an aircraft's default. */
-function isDefaultSpeed(speed: number): boolean {
-  return (
-    speed === DEFAULT_ROUTE_ANIMATION_SETTINGS.speedMps ||
-    Object.values(AIRCRAFT_DEFAULT_SPEED_MPS).includes(speed)
-  );
-}
 
 /** Recording lifecycle: idle, capturing the canvas, or writing the file. */
 type RecordStatus = "idle" | "recording" | "saving";
@@ -209,6 +223,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     getRouteAnimationSnapshot,
     getRouteAnimationSnapshot,
   );
+  const projectGeneration = useAppStore((s) => s.projectGeneration);
   // A stable key that only changes when geojson layers are added/removed/reordered
   // — NOT on unrelated per-layer edits (opacity/visibility/style rebuild the whole
   // `layers` array). Keying the effects below on this instead of the array avoids
@@ -276,12 +291,6 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     if (busy) finishFlightPlan();
   }, [busy]);
 
-  // Picking an aircraft sets its default speed, unless the user has set the
-  // speed by hand. Starts as "set by hand" when the speed the panel opens with
-  // is not one of the defaults (a saved project's own speed); the speed slider
-  // sets it. Applying a default never clears it.
-  const speedByHand = useRef(!isDefaultSpeed(getRouteAnimationSnapshot().speedMps));
-
   // Whether the selected layer is drawn elevated ("3D (Z values)") and how, kept
   // in a store-derived key so tweaking the exaggeration/offset in the Style
   // panel re-pushes the transform without re-resolving the geometry. Empty when
@@ -309,12 +318,14 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     layerId,
     playing,
     speedMps,
+    speedManual,
     loop,
     progress,
     followCamera,
     followPitch,
     followZoom,
     followRotate,
+    cameraView,
     markerStyle,
     showTrail,
     color,
@@ -324,6 +335,8 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     modelBank,
     modelHeadingOffset,
     flightPlan,
+    videoPreset,
+    videoFps,
   } = settings;
 
   // Discover which geojson layers contain line geometry. Resolution is async for
@@ -352,8 +365,9 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
   }, [geojsonLayerKey, mapControllerRef]);
 
   // Resolve the selected layer's geometry and hand it to the engine. Re-runs on
-  // selection change, when the set of geojson layers changes, or when the
-  // selected layer's data is replaced (not on unrelated per-layer edits).
+  // selection change, when the set of geojson layers changes, when the selected
+  // layer's data is replaced (not on unrelated per-layer edits), or when a project
+  // is loaded, which clears the route even if its layers have the same ids.
   // `setRouteAnimationRoute` no-ops when the geometry is unchanged, so playback
   // is never reset by this.
   useEffect(() => {
@@ -377,6 +391,9 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     void (async () => {
       const fc = await resolveLayerGeojson(layer, map).catch(() => null);
       if (cancelled) return;
+      // A renderer swap during the read removes the map it read from. That failure
+      // says nothing about the layer, so it must not clear the route the swap kept.
+      if (!fc && (mapControllerRef.current?.getMap() ?? undefined) !== map) return;
       const { coords, elevations } = flattenToRoute(fc);
       setRouteAnimationRoute(coords, elevations);
       // Mirror the map-side gate: the layer only renders 3D when its data has
@@ -387,7 +404,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [layerId, geojsonLayerKey, selectedGeojson, mapControllerRef]);
+  }, [layerId, geojsonLayerKey, selectedGeojson, projectGeneration, mapControllerRef]);
 
   // Tell the engine how the selected layer is drawn (flat vs elevated), so the
   // marker/trail ride the visualized 3D line. Re-runs when the layer's 3D style
@@ -467,7 +484,11 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
     const controller = new AbortController();
     recordAbortRef.current = controller;
     try {
+      const preset = ROUTE_VIDEO_PRESETS[videoPreset];
       const { blob, extension } = await recordRouteAnimation({
+        size: "size" in preset ? preset.size : undefined,
+        bitsPerSecond: preset.bitsPerSecond,
+        fps: videoFps,
         signal: controller.signal,
         onProgress: (fraction) => setRecordPercent(Math.round(fraction * 100)),
       });
@@ -485,7 +506,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
       // `recordRouteAnimation`, so no re-typing is needed here.
       const baseMime = isMp4 ? "video/mp4" : "video/webm";
       const name = await saveBinaryFileWithFallback(blob, {
-        defaultName: `route-animation.${extension}`,
+        defaultName: `route-${videoPreset}-${videoFps}fps.${extension}`,
         filters: [{ name: fileType, extensions: [extension] }],
         browserTypes: [{ description: fileType, accept: { [baseMime]: [`.${extension}`] } }],
         mimeType: baseMime,
@@ -670,8 +691,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
             disabled={busy}
             format={(v) => `${Math.round(v)} m/s`}
             onChange={(v) => {
-              speedByHand.current = true;
-              setRouteAnimationSettings({ speedMps: v });
+              setRouteAnimationSettings({ speedMps: v, speedManual: true });
             }}
           />
 
@@ -689,7 +709,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
                   const patch: Partial<RouteAnimationSettings> = { markerStyle: next };
                   // The 3D aircraft flies at its own pace (the drone's, unless the
                   // user has set one); the other markers keep the speed.
-                  if (next === "model" && aircraft !== "custom" && !speedByHand.current) {
+                  if (next === "model" && aircraft !== "custom" && !speedManual) {
                     patch.speedMps = AIRCRAFT_DEFAULT_SPEED_MPS[aircraft];
                   }
                   setRouteAnimationSettings(patch);
@@ -713,7 +733,7 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
               modelScale={modelScale}
               modelBank={modelBank}
               modelHeadingOffset={modelHeadingOffset}
-              speedByHand={speedByHand}
+              speedManual={speedManual}
               disabled={busy}
             />
           )}
@@ -749,6 +769,22 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
             Only shown while Follow is on. */}
           {followCamera && (
             <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2">
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                {t("toolbar.routeAnimation.cameraView")}
+                <Select
+                  value={cameraView}
+                  disabled={busy}
+                  onChange={(e) =>
+                    setRouteAnimationSettings({ cameraView: e.target.value as RouteCameraView })
+                  }
+                >
+                  {ROUTE_CAMERA_VIEWS.map((view) => (
+                    <option key={view} value={view}>
+                      {t(CAMERA_VIEW_LABEL_KEYS[view])}
+                    </option>
+                  ))}
+                </Select>
+              </label>
               <SliderRow
                 label={t("toolbar.routeAnimation.followPitch")}
                 icon={<Mountain className="h-3.5 w-3.5" />}
@@ -771,13 +807,16 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
                 format={(v) => v.toFixed(1)}
                 onChange={(v) => setRouteAnimationSettings({ followZoom: v })}
               />
-              <ToggleChip
-                active={followRotate}
-                icon={<Compass className="h-3.5 w-3.5" />}
-                label={t("toolbar.routeAnimation.followRotate")}
-                disabled={busy}
-                onClick={() => setRouteAnimationSettings({ followRotate: !followRotate })}
-              />
+              {/* The other views always turn with the route. */}
+              {(cameraView === "chase" || cameraView === "birdseye") && (
+                <ToggleChip
+                  active={followRotate}
+                  icon={<Compass className="h-3.5 w-3.5" />}
+                  label={t("toolbar.routeAnimation.followRotate")}
+                  disabled={busy}
+                  onClick={() => setRouteAnimationSettings({ followRotate: !followRotate })}
+                />
+              )}
             </div>
           )}
 
@@ -805,6 +844,44 @@ function RouteAnimationCard({ mapControllerRef }: RouteAnimationPanelProps) {
                   </span>
                 </div>
               ) : (
+                <div className="flex items-center gap-2">
+                  <Select
+                    aria-label={t("toolbar.routeAnimation.resolution")}
+                    title={t("toolbar.routeAnimation.resolution")}
+                    value={videoPreset}
+                    onChange={(e) =>
+                      setRouteAnimationSettings({
+                        videoPreset: e.target.value as RouteVideoPreset,
+                      })
+                    }
+                  >
+                    {Object.keys(ROUTE_VIDEO_PRESETS).map((preset) => (
+                      <option key={preset} value={preset}>
+                        {preset === "screen"
+                          ? t("toolbar.routeAnimation.resolutionScreen")
+                          : preset}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label={t("toolbar.routeAnimation.frameRate")}
+                    title={t("toolbar.routeAnimation.frameRate")}
+                    value={videoFps}
+                    onChange={(e) =>
+                      setRouteAnimationSettings({
+                        videoFps: Number(e.target.value) as RouteVideoFrameRate,
+                      })
+                    }
+                  >
+                    {ROUTE_VIDEO_FRAME_RATES.map((fps) => (
+                      <option key={fps} value={fps}>
+                        {t("toolbar.routeAnimation.fpsOption", { fps })}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              )}
+              {recordStatus === "idle" && (
                 <div className="flex items-center gap-2">
                   <Button
                     variant="outline"
@@ -937,11 +1014,11 @@ function SliderRow({
 /** Largest height the sliders offer, by reference. Typed values may go further (the plan clamps them). */
 const PLAN_HEIGHT_SLIDER_MAX = { agl: 3000, msl: 9000 } as const;
 
-/** Length of a plan along its points, in metres. */
-function planLengthMeters(plan: FlightPlan): number {
+/** Length of a plan along its points on a body of this radius, in metres. */
+function planLengthMeters(plan: FlightPlan, radiusM: number): number {
   let total = 0;
   for (let i = 1; i < plan.points.length; i += 1) {
-    total += haversineMeters(plan.points[i - 1]!, plan.points[i]!);
+    total += haversineMeters(plan.points[i - 1]!, plan.points[i]!, radiusM);
   }
   return total;
 }
@@ -982,6 +1059,7 @@ function FlightPlanSection({ plan, planning, groundMissing, disabled }: FlightPl
   const modeId = useId();
   const app = getRouteAnimationApp();
   const otherTool = useOtherMapTool(app, planning);
+  const radiusM = useAppStore((s) => meanRadiusMeters(getEllipsoid(s.preferences.map.ellipsoidId)));
 
   const update = (options: FlightPlanOptions) => {
     if (app) updateFlightPlanOptions(app, options);
@@ -1031,7 +1109,7 @@ function FlightPlanSection({ plan, planning, groundMissing, disabled }: FlightPl
               ? t("toolbar.routeAnimation.flightPlan.draftHint")
               : t("toolbar.routeAnimation.flightPlan.summary", {
                   count: plan.points.length,
-                  km: planLengthMeters(plan) / 1000,
+                  km: planLengthMeters(plan, radiusM) / 1000,
                 })}
           </p>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1225,9 +1303,9 @@ function FlightPlanSection({ plan, planning, groundMissing, disabled }: FlightPl
                   covered:
                     Math.min(
                       plan.segments.reduce((sum, s) => sum + s.lengthMeters, 0),
-                      planLengthMeters(plan),
+                      planLengthMeters(plan, radiusM),
                     ) / 1000,
-                  totalKm: planLengthMeters(plan) / 1000,
+                  totalKm: planLengthMeters(plan, radiusM) / 1000,
                 })}
               </p>
             )}
@@ -1324,7 +1402,7 @@ interface AircraftOptionsProps {
   modelBank: boolean;
   modelHeadingOffset: number;
   /** True once the user has set the speed themselves; the aircraft defaults then stay out of the way. */
-  speedByHand: RefObject<boolean>;
+  speedManual: boolean;
   disabled: boolean;
 }
 
@@ -1341,7 +1419,7 @@ function AircraftOptions({
   modelScale,
   modelBank,
   modelHeadingOffset,
-  speedByHand,
+  speedManual,
   disabled,
 }: AircraftOptionsProps) {
   const { t } = useTranslation();
@@ -1404,7 +1482,7 @@ function AircraftOptions({
                   ? { aircraft: value, modelScale: 1 }
                   : { aircraft: value };
               // A built-in aircraft brings its usual speed, unless the user chose one.
-              if (value !== "custom" && !speedByHand.current) {
+              if (value !== "custom" && !speedManual) {
                 patch.speedMps = AIRCRAFT_DEFAULT_SPEED_MPS[value];
               }
               setRouteAnimationSettings(patch);
