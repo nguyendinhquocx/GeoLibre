@@ -998,6 +998,21 @@ in `raster-symbology.ts` stays a hand-kept copy.
 pipeline, a changed curve or a retuned log strength fails
 `npm run test:frontend`. Run `tests/raster-symbology.test.ts` too.
 
+### `maplibre-gl-raster`: split-view pane engine switches
+
+`mountPaneRasterControl` (`packages/plugins/src/plugins/maplibre-raster.ts`)
+uses private fields of the control's `_layerManager`. Each is an optional call,
+so a rename fails silently. On a bump, check that these still exist:
+
+- `_cogEngine.sync([])` and `_titilerEngine.sync([])` empty the layer list of the
+  engine a pane leaves. Upstream's `setEngine` calls their `clear()`, which keeps
+  that list, so the next style change would draw the old raster again. Drop the
+  calls once `clear()` empties it.
+- `_rebuild()` sets the deck.gl layers again when the pane's projection changes.
+
+To check by hand, classify a raster in a split view, switch the map CRS to
+EPSG:4326 and back, and confirm the second map shows the classes again.
+
 ### `maplibre-gl-raster`: pixel inspector click filter
 
 `packages/plugins/src/plugins/maplibre-raster.ts` passes
@@ -1823,11 +1838,11 @@ render when a deployment configures one.
 | --------------------- | ------------------------- | ----------------- |
 | `rawBytes`            | 3 MiB, minified           | ~2.2 MB           |
 | `gzipBytes`           | 900 KiB, gzip level 9     | ~680 kB           |
-| `firstView.rawBytes`  | 11.5 MiB, minified        | ~11.4 MiB         |
-| `firstView.gzipBytes` | 3.75 MiB, gzip level 9    | ~3.63 MiB         |
+| `firstView.rawBytes`  | 10.75 MiB, minified       | ~10.63 MiB        |
+| `firstView.gzipBytes` | 3.5 MiB, gzip level 9     | ~3.32 MiB         |
 
 The first-view budgets are the measured size rounded up to the next quarter
-MiB, so they act as a tight ratchet: about 1% raw and 3% gzip headroom on the
+MiB, so they act as a tight ratchet: about 1% raw and 5% gzip headroom on the
 report's figures when set. The Tauri, embed, store and no-CDN builds measured
 the same or smaller. When a change makes the first view smaller, lower them in
 the same PR.

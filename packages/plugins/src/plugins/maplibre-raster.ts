@@ -6,6 +6,7 @@ import {
   MAP_CRS_CHANGE_EVENT,
   parseCrsTransformMetadata,
   resolveReadableUrl,
+  type GeoLibreLayer,
   shouldZoomToNewLayers,
   styleValue,
   useAppStore,
@@ -13,6 +14,7 @@ import {
   patchJpegCogSource,
 } from "@geolibre/core";
 import type { Layer } from "@deck.gl/core";
+import type { Map as MapLibreMap } from "maplibre-gl";
 import type { Map as MapboxMap } from "mapbox-gl";
 import type {
   RasterControl,
@@ -60,11 +62,18 @@ import {
 export { clearAllDeferredRasterLayerIds } from "./raster-layer-sync";
 import { rasterMosaicFile, rasterMosaicOf } from "./raster-mosaic-manifest";
 import {
+  EMBEDDED_RASTER_KEY,
+  embeddedRasterFile,
+  MAX_EMBEDDED_RASTER_BYTES,
+} from "./raster-project-data";
+import {
   activateRasterClassification,
+  attachPaneRasterClassification,
   disposeAllRasterClassification,
   disposeRasterClassification,
 } from "./raster-symbology-texture";
 import { disposeAllPaletteLegends, disposePaletteLegend } from "./raster-palette";
+import { paneRenderEngine, type MountedPaneRasterControl } from "./pane-raster-mirror";
 import { isNonTiledRasterError } from "./non-tiled-raster-error";
 import { needsOverviewsToDrawZoomedOut, readRasterPyramidShape } from "./overviewless-raster";
 import { readableStacLayerHref } from "./stac-signing";
@@ -184,6 +193,9 @@ type MapControlHost = {
 };
 type MapboxOverlayConstructor = new (props: Record<string, unknown>) => OverlayLike;
 type RasterLayerManagerInternals = {
+  _rebuild?: () => void;
+  _cogEngine?: { sync: (layers: []) => void } | null;
+  _titilerEngine?: { sync: (layers: []) => void } | null;
   // Comparison-mirror readiness reads the real MapboxOverlay. The main-map
   // shared-overlay proxy need not expose these fields. Verified with 0.14.11.
   _overlay?: {
@@ -959,7 +971,7 @@ export function restoreRasterLayers(
       // early, and the next control event would then prune the not-yet-replayed
       // layers out of the store.
       const scopeDeniedByLayer = new Map<string, string>();
-      const localFiles = await readLocalRasterFiles(
+      const { files: localFiles, embeddedFiles } = await readLocalRasterFiles(
         control,
         skipPaths,
         onlyPaths,
@@ -1133,6 +1145,25 @@ export function restoreRasterLayers(
                 zoomTo: false,
               })
               .then(async () => {
+                const bytesUrl = control.getRaster(layerId)?.source;
+                const current = useAppStore.getState();
+                const liveLayer = current.layers.find((candidate) => candidate.id === layerId);
+                const attachment = layer.metadata[EMBEDDED_RASTER_KEY];
+                if (
+                  bytesUrl?.kind === "file" &&
+                  restoreSource instanceof File &&
+                  embeddedFiles.has(restoreSource) &&
+                  control === rasterControl &&
+                  current.projectGeneration === restoreGeneration &&
+                  typeof attachment === "string" &&
+                  liveLayer &&
+                  liveLayer.metadata[EMBEDDED_RASTER_KEY] === attachment &&
+                  liveLayer.metadata.localBytesUrl !== bytesUrl.objectUrl
+                ) {
+                  current.updateLayer(layerId, {
+                    metadata: { ...liveLayer.metadata, localBytesUrl: bytesUrl.objectUrl },
+                  });
+                }
                 // If a saved raster (Web File, Desktop local URL, or remote URL)
                 // was replaced with a different CRS while the project was closed,
                 // drop the stale approval record so Layer Metadata does not
@@ -1285,9 +1316,11 @@ async function readLocalRasterFiles(
   skipPaths?: ReadonlySet<string>,
   onlyPaths?: ReadonlySet<string>,
   scopeDeniedByLayer?: Map<string, string>,
-): Promise<Map<string, File | string>> {
+): Promise<{ files: Map<string, File | string>; embeddedFiles: Set<File> }> {
   const files = new Map<string, File | string>();
+  const embeddedFiles = new Set<File>();
   const reader = localRasterFileReader;
+  let remainingEmbeddedBytes = MAX_EMBEDDED_RASTER_BYTES;
 
   for (const layer of useAppStore.getState().layers) {
     if (!isRasterControlStoreLayer(layer)) continue;
@@ -1304,6 +1337,13 @@ async function readLocalRasterFiles(
     const mosaic = rasterMosaicOf(layer.metadata);
     if (mosaic) {
       files.set(layer.id, rasterMosaicFile(mosaic));
+      continue;
+    }
+    const embedded = embeddedRasterFile(layer, remainingEmbeddedBytes);
+    if (embedded) {
+      files.set(layer.id, embedded);
+      embeddedFiles.add(embedded);
+      remainingEmbeddedBytes -= embedded.size;
       continue;
     }
     const bytesUrl = layer.metadata.localBytesUrl;
@@ -1331,7 +1371,7 @@ async function readLocalRasterFiles(
       );
     }
   }
-  return files;
+  return { files, embeddedFiles };
 }
 
 async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl | null> {
@@ -1383,6 +1423,116 @@ async function ensureRasterControl(app: GeoLibreAppAPI): Promise<RasterControl |
   }
 
   return rasterControl;
+}
+
+// What each split-view pane's engine depends on besides its layers: the main
+// control's engine and TiTiler server. Run when that control changes or goes.
+const paneEngineUpdates = new Set<() => void>();
+
+function updatePaneEngines(): void {
+  for (const update of paneEngineUpdates) update();
+}
+
+/**
+ * Mount a hidden raster control on a secondary split-view pane. It gets the
+ * decoding, reprojection and symbology patches of the main control but none of
+ * its store sync, so a pane can only follow the project, never edit it.
+ *
+ * @param map - The pane's map.
+ * @returns The control, and the functions that switch its engine and remove it.
+ */
+export async function mountPaneRasterControl(map: MapLibreMap): Promise<MountedPaneRasterControl> {
+  const RasterControlClass = await getRasterControlClass();
+  const control = new RasterControlClass({
+    ...(defaultEpsgResolver ? { epsgResolver: datumShiftEpsgResolver(defaultEpsgResolver()) } : {}),
+    collapsed: true,
+    // Local, and drawable on any projection. Others go through setEngine below.
+    engine: "cog-tiler-wasm",
+    interleaved: !isTauriRuntime(),
+  });
+  // As on the main map: deck.gl's COG tiles cannot draw on MapLibre's globe.
+  for (const event of ["rasteradd", "rasterchange"] as const) {
+    control.on(event, () => {
+      if (rendersNativeMapLibreLayer(control.getEngine())) return;
+      if (control.getRasters().length > 0) ensureMercatorProjection(control.getMap());
+    });
+  }
+  map.addControl(control);
+  const container = control.getContainer();
+  if (container) container.style.display = "none";
+  // The inspector would open a second pixel popup on the pane's clicks.
+  control.setInspectorClickFilter(() => false);
+  const detachClassification = attachPaneRasterClassification(control);
+  let requestedEngine: RenderEngine = "cog-tiler-wasm";
+  const updateEngine = () => {
+    const engine = paneRenderEngine(
+      requestedEngine,
+      rasterControl?.getEngine(),
+      Boolean(getActiveMapCrsInfo(map)) || isCustomMapLibreProjection(map),
+    );
+    // Before the switch, so no raster is sent to the default server first.
+    if (engine === "titiler" && rasterControl) {
+      control.setTitilerEndpoint(rasterControl.getTitilerEndpoint());
+    }
+    if (control.getEngine() === engine) return;
+    control.setEngine(engine);
+    // Upstream clears the engine it leaves but not that engine's layer list, so
+    // the next style change would draw the old raster over the new one.
+    const manager = (control as unknown as RasterControlInternals)._layerManager;
+    if (engine !== "cog-tiler-wasm") manager?._cogEngine?.sync([]);
+    if (engine !== "titiler") manager?._titilerEngine?.sync([]);
+  };
+  // The deck.gl overlay picks its globe or flat view when its layers are set.
+  // The switch to mercator above can land later, once the pane's style settles,
+  // so set them again or the raster stays blank.
+  const onProjectionChange = () => {
+    updateEngine();
+    if (rendersNativeMapLibreLayer(control.getEngine())) return;
+    (control as unknown as RasterControlInternals)._layerManager?._rebuild?.();
+  };
+  map.on("projectiontransition", onProjectionChange);
+  window.addEventListener(MAP_CRS_CHANGE_EVENT, updateEngine);
+  paneEngineUpdates.add(updateEngine);
+  const remove = () => {
+    paneEngineUpdates.delete(updateEngine);
+    window.removeEventListener(MAP_CRS_CHANGE_EVENT, updateEngine);
+    map.off("projectiontransition", onProjectionChange);
+    detachClassification();
+    (
+      control as unknown as { _geolibreCustomCrsListenerDispose?: () => void }
+    )._geolibreCustomCrsListenerDispose?.();
+    try {
+      map.removeControl(control);
+    } catch (error) {
+      // The pane's map may already be gone.
+      console.debug("[GeoLibre] pane raster control removal", error);
+    }
+  };
+  try {
+    await patchTauriRasterOverlayFactory(control);
+  } catch (error) {
+    remove();
+    throw error;
+  }
+  patchCogTilerJpegTables(control);
+  guardCustomProjectionEngineSwitch(control);
+  const setEngine = (engine: RenderEngine) => {
+    requestedEngine = engine;
+    updateEngine();
+  };
+  return { control, setEngine, remove };
+}
+
+/**
+ * The address a split-view pane reads a remote raster from: signed afresh, as
+ * in {@link restoreRasterLayers}, because the store never holds a signature.
+ *
+ * @param layer - The raster's store layer.
+ * @param url - The layer's stored URL.
+ */
+export async function readablePaneRasterUrl(layer: GeoLibreLayer, url: string): Promise<string> {
+  const href = await readableStacLayerHref(layer, url);
+  return resolveReadableUrl(href);
 }
 
 /**
@@ -1779,6 +1929,8 @@ function createRasterControl(
   };
   control.on("expand", panelStateSyncHandler);
   control.on("collapse", panelStateSyncHandler);
+  // Emitted for an engine or TiTiler server change, among others.
+  control.on("rasterchange", updatePaneEngines);
   wireRasterStoreSync(control);
   patchRasterControlOnRemove(control, panelStateSyncHandler);
 
@@ -1984,6 +2136,13 @@ function patchRasterControlOnRemove(
 ): void {
   const originalOnRemove = control.onRemove.bind(control);
   control.onRemove = () => {
+    const fileUrls = new Map(
+      control
+        .getRasters()
+        .flatMap(({ id, source }) =>
+          source.kind === "file" ? [[id, source.objectUrl] as const] : [],
+        ),
+    );
     originalOnRemove();
     const crsGuardTarget = control as unknown as {
       _geolibreCustomCrsListenerDispose?: () => void;
@@ -1999,6 +2158,25 @@ function patchRasterControlOnRemove(
       restorePanelExpandTimeout = null;
     }
     unwireRasterStoreSync();
+    // The control revokes these URLs on removal. An embedded raster can be
+    // replayed by the next renderer from its attachment.
+    useAppStore.setState((state) => {
+      let changed = false;
+      const layers = state.layers.map((layer) => {
+        const url = fileUrls.get(layer.id);
+        if (
+          !url ||
+          layer.metadata.localBytesUrl !== url ||
+          typeof layer.metadata[EMBEDDED_RASTER_KEY] !== "string"
+        ) {
+          return layer;
+        }
+        const { localBytesUrl: _revoked, ...metadata } = layer.metadata;
+        changed = true;
+        return { ...layer, metadata };
+      });
+      return changed ? { layers } : state;
+    });
     disposeAllRasterClassification();
     disposeAllPaletteLegends();
     // A control torn down mid-restore must not leave its successor
@@ -2010,6 +2188,7 @@ function patchRasterControlOnRemove(
     rasterControl = null;
     rasterControlMounted = false;
     rasterHostApp = null;
+    updatePaneEngines();
   };
 }
 
