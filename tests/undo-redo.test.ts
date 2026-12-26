@@ -17,6 +17,8 @@ import {
   withoutHistory,
 } from "../packages/core/src/store";
 import { createEmptyProject } from "../packages/core/src/project";
+import type { GeoLibreLayer } from "../packages/core/src/types";
+import { geojsonLayer } from "./helpers/layer-fixtures";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -517,6 +519,392 @@ describe("undo/redo behavior", () => {
     undo();
     assert.deepEqual(useAppStore.getState().selectedFeatureIds, ["f1"]);
     assert.equal(useAppStore.getState().selectedFeatureId, "f1");
+  });
+});
+
+describe("features that load in after an edit", () => {
+  /** A layer opened by URL whose features are still on their way. */
+  const waitingLayer = (patch: Partial<GeoLibreLayer> = {}) =>
+    geojsonLayer({
+      id: "late",
+      name: "Late",
+      source: { type: "geojson", data: "https://data.example/late.geojson" },
+      geojson: undefined,
+      ...patch,
+    });
+  const otherLayer = geojsonLayer({ id: "other", name: "Other" });
+  const table = (...rows: Record<string, unknown>[]) => ({
+    type: "FeatureCollection" as const,
+    features: rows.map((properties, i) => ({
+      type: "Feature" as const,
+      geometry: { type: "Point" as const, coordinates: [i, i] },
+      properties,
+    })),
+  });
+  const open = (...layers: GeoLibreLayer[]) =>
+    useAppStore.getState().loadProject({ ...createEmptyProject(), layers }, null);
+  const get = (id: string) => {
+    const layer = useAppStore.getState().layers.find((candidate) => candidate.id === id);
+    assert.ok(layer, `no layer ${id}`);
+    return layer;
+  };
+  const rows = (id: string) => get(id).geojson?.features.map((feature) => feature.properties);
+  /** Load a layer's features the way the loaders do: in the background. */
+  const arrive = (id: string, geojson: ReturnType<typeof table>) =>
+    withoutHistory(() => {
+      const metadata = { ...get(id).metadata, featureCount: geojson.features.length };
+      useAppStore.getState().updateLayer(id, { geojson, metadata });
+    });
+
+  beforeEach(() => setHistoryCoalesceMs(0));
+
+  it("stay when the edit is undone and redone", () => {
+    open(waitingLayer(), otherLayer);
+    useAppStore.getState().setLayerVisibility("other", false);
+    arrive("late", table({ name: "a" }, { name: "b" }));
+    const late = get("late");
+    assert.deepEqual(rows("late"), [{ name: "a" }, { name: "b" }]);
+    assert.equal(late.metadata.featureCount, 2);
+
+    // The very same layer object, so the map has nothing to update for it.
+    undo();
+    assert.equal(get("other").visible, true);
+    assert.equal(get("late"), late);
+
+    redo();
+    assert.equal(get("other").visible, false);
+    assert.equal(get("late"), late);
+  });
+
+  it("stay when the undone edits are to their own layer", () => {
+    open(waitingLayer({ metadata: { group: "opened" } }));
+    const { updateLayer, setLayerOpacity } = useAppStore.getState();
+    setLayerOpacity("late", 0.5);
+    updateLayer("late", { metadata: { ...get("late").metadata, group: "edited" } });
+    const loaded = table({ name: "a" });
+    arrive("late", loaded);
+
+    undo();
+    assert.deepEqual(get("late").metadata, { group: "opened", featureCount: 1 });
+    assert.equal(get("late").opacity, 0.5);
+    assert.equal(get("late").geojson, loaded);
+
+    undo();
+    assert.equal(get("late").opacity, 1);
+    assert.equal(get("late").geojson, loaded);
+    assert.equal(get("late").metadata.featureCount, 1);
+  });
+
+  it("do not bring back an undone edit to a field that the load changed too", () => {
+    // As when a layer is restyled just before the vector control hands it over.
+    const styled = (fillColor: string) => ({ vectorState: { style: { fillColor } } });
+    open(waitingLayer({ metadata: styled("#ff0000") }));
+    const { updateLayer } = useAppStore.getState();
+    updateLayer("late", { metadata: styled("#0000ff") });
+    const geojson = table({ name: "a" });
+    withoutHistory(() => updateLayer("late", { geojson, metadata: styled("#0000ff") }));
+
+    undo();
+    assert.deepEqual(get("late").metadata, styled("#ff0000"));
+    assert.equal(get("late").geojson, geojson);
+  });
+
+  it("reach a step that holds equal values in other objects", () => {
+    open(waitingLayer({ metadata: { bounds: [0, 0, 0, 0] } }));
+    const { updateLayer } = useAppStore.getState();
+    // As the map controls do, which write a layer anew when anything on it changes.
+    const source = { ...get("late").source };
+    updateLayer("late", { opacity: 0.5, source, metadata: { bounds: [0, 0, 0, 0] } });
+    const geojson = table({ name: "a" });
+    withoutHistory(() => updateLayer("late", { geojson, metadata: { bounds: [0, 0, 1, 1] } }));
+
+    undo();
+    assert.equal(get("late").opacity, 1);
+    assert.equal(get("late").geojson, geojson);
+    assert.deepEqual(get("late").metadata, { bounds: [0, 0, 1, 1] });
+  });
+
+  it("reach the steps that were undone before they arrived", () => {
+    open(waitingLayer(), otherLayer);
+    useAppStore.getState().setLayerVisibility("other", false);
+    undo();
+    const loaded = table({ name: "a" });
+    arrive("late", loaded);
+
+    redo();
+    assert.equal(get("other").visible, false);
+    assert.equal(get("late").geojson, loaded);
+  });
+
+  it("do not reach a step that holds another source, or no such layer", () => {
+    open(otherLayer);
+    useAppStore.getState().addLayer(waitingLayer());
+    useAppStore.getState().updateLayer("late", {
+      source: { type: "geojson", data: "https://data.example/moved.geojson" },
+    });
+    arrive("late", table({ name: "moved" }));
+
+    undo();
+    assert.equal(get("late").source.data, "https://data.example/late.geojson");
+    assert.equal(get("late").geojson, undefined);
+    undo();
+    assert.deepEqual(
+      useAppStore.getState().layers.map((layer) => layer.id),
+      ["other"],
+    );
+  });
+
+  it("do not replace the features a step has of its own", () => {
+    open(waitingLayer());
+    const { updateLayer } = useAppStore.getState();
+    // Refreshed by hand while the first download was still running.
+    const refreshed = table({ n: 1 }, { n: 2 }, { n: 3 });
+    updateLayer("late", { geojson: refreshed });
+    const [first, ...rest] = refreshed.features;
+    const edited = { ...refreshed, features: [{ ...first, properties: { n: 9 } }, ...rest] };
+    updateLayer("late", { geojson: edited });
+    undo();
+    undo();
+    const loaded = table({ n: 0 });
+    arrive("late", loaded);
+
+    redo();
+    assert.deepEqual(rows("late"), [{ n: 1 }, { n: 2 }, { n: 3 }]);
+    assert.deepEqual(get("late").metadata, {});
+    redo();
+    assert.deepEqual(rows("late"), [{ n: 9 }, { n: 2 }, { n: 3 }]);
+    undo();
+    undo();
+    assert.equal(get("late").geojson, loaded);
+  });
+
+  it("cost no undo steps, however many they are", () => {
+    const budget = getMaxHistoryFeatureCount();
+    setMaxHistoryFeatureCount(3);
+    try {
+      open(waitingLayer(), otherLayer);
+      for (const opacity of [0.8, 0.6, 0.4]) {
+        useAppStore.getState().setLayerOpacity("other", opacity);
+      }
+      const loaded = bigFC(10);
+      arrive("late", loaded);
+      assert.equal(pastLen(), 3);
+      for (const opacity of [0.6, 0.8, 1]) {
+        undo();
+        assert.equal(get("other").opacity, opacity);
+        assert.equal(get("late").geojson, loaded);
+      }
+    } finally {
+      setMaxHistoryFeatureCount(budget);
+    }
+  });
+
+  it("leave the history alone when a background change brings none", () => {
+    open(waitingLayer(), otherLayer);
+    useAppStore.getState().setLayerVisibility("other", false);
+    const { pastStates, futureStates } = useAppStore.temporal.getState();
+    withoutHistory(() =>
+      useAppStore.getState().updateLayer("late", { metadata: { error: "offline" } }),
+    );
+    assert.equal(useAppStore.temporal.getState().pastStates, pastStates);
+    assert.equal(useAppStore.temporal.getState().futureStates, futureStates);
+  });
+
+  it("leave the history alone when no snapshot needs the arriving features", () => {
+    open(otherLayer);
+    useAppStore.getState().setLayerVisibility("other", false);
+    useAppStore.getState().addLayer(waitingLayer());
+    const { pastStates, futureStates } = useAppStore.temporal.getState();
+    assert.equal(pastStates.length, 2);
+    arrive("late", table({ name: "a" }));
+    assert.equal(useAppStore.temporal.getState().pastStates, pastStates);
+    assert.equal(useAppStore.temporal.getState().futureStates, futureStates);
+  });
+
+  it("fill multiple layers arriving in one withoutHistory call in a single pass", () => {
+    open(
+      waitingLayer({ id: "late-1", source: { type: "geojson", data: "https://data.example/1" } }),
+      waitingLayer({ id: "late-2", source: { type: "geojson", data: "https://data.example/2" } }),
+      otherLayer,
+    );
+    useAppStore.getState().setLayerVisibility("other", false);
+    const first = table({ name: "one" });
+    const second = table({ name: "two" });
+    let stackRewrites = 0;
+    const unsub = useAppStore.temporal.subscribe((state, prev) => {
+      if (state.pastStates !== prev.pastStates || state.futureStates !== prev.futureStates) {
+        stackRewrites += 1;
+      }
+    });
+    try {
+      withoutHistory(() => {
+        useAppStore.getState().updateLayer("late-1", { geojson: first });
+        useAppStore.getState().updateLayer("late-2", { geojson: second });
+      });
+    } finally {
+      unsub();
+    }
+    assert.equal(stackRewrites, 1);
+    undo();
+    assert.equal(get("late-1").geojson, first);
+    assert.equal(get("late-2").geojson, second);
+  });
+
+  describe("with joins", () => {
+    const joinTo = (joinLayerId: string) => [
+      { id: "j", joinLayerId, joinField: "code", targetField: "code" },
+    ];
+    const setPop = (index: number, pop: number) => {
+      const geojson = get("table").geojson;
+      assert.ok(geojson);
+      const features = geojson.features.map((feature, i) =>
+        i === index ? { ...feature, properties: { ...feature.properties, pop } } : feature,
+      );
+      useAppStore.getState().updateLayer("table", { geojson: { ...geojson, features } });
+    };
+    const codes = table({ code: "a", pop: 1 }, { code: "b", pop: 2 }, { code: "c", pop: 3 });
+
+    it("keep their joined and virtual columns", () => {
+      open(
+        waitingLayer({
+          joins: joinTo("table"),
+          virtualFields: [{ id: "v", name: "double", expression: '["*", ["get", "pop"], 2]' }],
+        }),
+        geojsonLayer({ id: "table", geojson: codes }),
+      );
+      useAppStore.getState().setLayerVisibility("table", false);
+      arrive("late", table({ code: "a" }));
+      const derived = get("late").geojson;
+      assert.deepEqual(rows("late"), [{ code: "a", pop: 1, double: 2 }]);
+
+      undo();
+      // The same collection, so the map has nothing to load again.
+      assert.equal(get("late").geojson, derived);
+      assert.deepEqual(get("late").joins?.[0].addedFields, ["pop"]);
+    });
+
+    it("show the join table as it was at each step", () => {
+      open(waitingLayer({ joins: joinTo("table") }), geojsonLayer({ id: "table", geojson: codes }));
+      setPop(0, 10);
+      setPop(0, 100);
+      arrive("late", table({ code: "a" }, { code: "c" }));
+      assert.deepEqual(rows("late"), [
+        { code: "a", pop: 100 },
+        { code: "c", pop: 3 },
+      ]);
+      // Both steps hold one copy, so more steps take no more memory.
+      const copies = useAppStore.temporal
+        .getState()
+        .pastStates.map(({ layers }) => layers?.find(({ id }) => id === "late")?.geojson);
+      assert.ok(copies[0]);
+      assert.equal(copies[1], copies[0]);
+
+      for (const pop of [10, 1]) {
+        undo();
+        assert.equal(rows("table")?.[0]?.pop, pop);
+        assert.deepEqual(rows("late"), [
+          { code: "a", pop },
+          { code: "c", pop: 3 },
+        ]);
+      }
+      redo();
+      assert.equal(rows("table")?.[0]?.pop, 10);
+      assert.equal(rows("late")?.[0]?.pop, 10);
+    });
+
+    it("get the joins and virtual fields that each step defines", () => {
+      open(waitingLayer(), geojsonLayer({ id: "table", geojson: codes }));
+      const { setLayerJoins, setLayerVirtualFields } = useAppStore.getState();
+      const field = (expression: string) => [{ id: "v", name: "v", expression }];
+      setLayerVirtualFields("late", field('["upcase", ["get", "code"]]'));
+      setLayerVirtualFields("late", field('["length", ["get", "code"]]'));
+      setLayerJoins("late", joinTo("table"));
+      arrive("late", table({ code: "a" }));
+
+      assert.deepEqual(rows("late"), [{ code: "a", pop: 1, v: 1 }]);
+      for (const row of [{ code: "a", v: 1 }, { code: "a", v: "A" }, { code: "a" }]) {
+        undo();
+        assert.deepEqual(rows("late"), [row]);
+      }
+    });
+
+    it("are joined in whichever order two joined layers load", () => {
+      for (const order of [
+        ["late", "table"],
+        ["table", "late"],
+      ]) {
+        open(
+          waitingLayer({ joins: joinTo("table") }),
+          waitingLayer({ id: "table", source: { type: "geojson", url: "/table.geojson" } }),
+          otherLayer,
+        );
+        useAppStore.getState().setLayerVisibility("other", false);
+        for (const id of order) arrive(id, id === "table" ? codes : table({ code: "b" }));
+        assert.deepEqual(rows("late"), [{ code: "b", pop: 2 }]);
+        undo();
+        assert.equal(get("other").visible, true);
+        assert.deepEqual(rows("late"), [{ code: "b", pop: 2 }], order.join(", then "));
+      }
+    });
+
+    it("leave joined columns that are complete as they are", () => {
+      open(
+        geojsonLayer({ id: "table", geojson: codes }),
+        geojsonLayer({ id: "shapes", geojson: table({ code: "a" }), joins: joinTo("table") }),
+        geojsonLayer({
+          id: "off",
+          geojson: table({ code: "a" }),
+          joins: [{ ...joinTo("table")[0], enabled: false }],
+        }),
+        // Only a project edited by hand can hold a layer that joins itself.
+        geojsonLayer({ id: "self", geojson: table({ code: "a" }), joins: joinTo("self") }),
+        geojsonLayer({ id: "early", geojson: table({ code: "a" }), joins: joinTo("late") }),
+        waitingLayer({ joins: joinTo("table") }),
+      );
+      useAppStore.getState().setLayerVisibility("table", false);
+      const before = ["shapes", "off", "self", "early", "late"].map((id) => get(id));
+      undo();
+      assert.deepEqual(rows("shapes"), [{ code: "a", pop: 1 }]);
+      for (const layer of before) assert.equal(get(layer.id), layer, layer.id);
+    });
+
+    it("stay joined to the layers that use them", () => {
+      open(
+        geojsonLayer({
+          id: "shapes",
+          geojson: table({ code: "a", name: "A" }, { code: "b", name: "B" }),
+          joins: joinTo("late"),
+        }),
+        waitingLayer(),
+      );
+      const rename = (name: string) => {
+        const geojson = get("shapes").geojson;
+        assert.ok(geojson);
+        const [first, ...rest] = geojson.features;
+        const renamed = { ...first, properties: { ...first.properties, name } };
+        useAppStore
+          .getState()
+          .updateLayer("shapes", { geojson: { ...geojson, features: [renamed, ...rest] } });
+      };
+      rename("A1");
+      rename("A2");
+      arrive("late", codes);
+
+      for (const name of ["A1", "A"]) {
+        undo();
+        assert.deepEqual(rows("shapes"), [
+          { code: "a", name, pop: 1 },
+          { code: "b", name: "B", pop: 2 },
+        ]);
+      }
+      for (const name of ["A1", "A2"]) {
+        redo();
+        assert.deepEqual(rows("shapes"), [
+          { code: "a", name, pop: 1 },
+          { code: "b", name: "B", pop: 2 },
+        ]);
+      }
+    });
   });
 });
 

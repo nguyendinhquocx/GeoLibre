@@ -66,6 +66,7 @@ import {
   layerSupportsPolylineExport,
   resolveLayerGeojson,
 } from "../apps/geolibre-desktop/src/lib/vector-export";
+import { geojsonLayer } from "./helpers/layer-fixtures";
 
 function makePoints(count: number): FeatureCollection<Point> {
   return {
@@ -549,6 +550,22 @@ describe("out-of-store GeoArrow layers and lazy GeoJSON consumers", () => {
     // Redo restores the edited geojson
     redo();
     assert.equal(useAppStore.getState().layers[0].geojson?.features[0].properties?.value, 999);
+  });
+
+  it("keeps a dataset that loaded in after an edit when the edit is undone", () => {
+    const { addLayer, setLayerOpacity, updateLayer } = useAppStore.getState();
+    addLayer(geojsonLayer({ id: "late", geojson: undefined }));
+    setLayerOpacity("late", 0.5);
+    const batch = featureCollectionToGeoArrow(makePoints(5), { columnar: true })!;
+    const datasetId = registerVectorDataset(batch);
+    withoutHistory(() => updateLayer("late", { datasetId }));
+
+    undo();
+    const layer = useAppStore.getState().layers.find((l) => l.id === "late")!;
+    assert.equal(layer.opacity, 1);
+    assert.equal(layer.geojson, undefined);
+    assert.equal(layer.datasetId, datasetId);
+    assert.equal(getLayerFeatureCount(layer), 5);
   });
 
   it("deferGeojson omits inline geojson on large addGeoJsonLayer imports", () => {

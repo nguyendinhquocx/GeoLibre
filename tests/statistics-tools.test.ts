@@ -3,6 +3,7 @@ import { afterEach, describe, it } from "node:test";
 import {
   DEFAULT_LAYER_STYLE,
   geodesicDistance,
+  getActiveMeanRadiusMeters,
   setActiveEllipsoidId,
   type GeoLibreLayer,
 } from "@geolibre/core";
@@ -28,7 +29,7 @@ import {
   spaceTimeCubeSteps,
   timestampResolutionMs,
 } from "../packages/processing/src/statistics-tools";
-import type { Feature, FeatureCollection, Point } from "geojson";
+import type { Feature, FeatureCollection, MultiPolygon, Point, Polygon, Position } from "geojson";
 
 /** Build a point layer from [lon, lat, properties] tuples. */
 function pointLayer(
@@ -74,6 +75,12 @@ function run(
     addResultLayer: (name, geojson, options) => results.push({ name, geojson, options }),
   });
   return { messages, results };
+}
+
+/** The rings of a grid cell, which is in two parts when it lies across ±180°. */
+function cellRings(cell: Feature): Position[][] {
+  const { type, coordinates } = cell.geometry as Polygon | MultiPolygon;
+  return type === "Polygon" ? [coordinates[0]] : coordinates.map(([ring]) => ring);
 }
 
 /** Parse the numeric value off a logged "Label: 1.2345" line. */
@@ -505,10 +512,11 @@ describe("average nearest neighbor", () => {
       ]),
       {},
     ).messages;
-    // Study area 441,233,920,694,280.7 m² (-180..180, -60..60).
+    // Study area 330,925,440,520,710.6 m² (-60..60, and 270° wide: the points are
+    // 90° apart, and the box leaves out one of the gaps).
     assert.equal(loggedNumber(globe, "Observed mean distance:"), 7737790.92);
-    assert.equal(loggedNumber(globe, "Expected mean distance:"), 4696987.97);
-    assert.equal(loggedNumber(globe, "NN ratio:"), 1.6474);
+    assert.equal(loggedNumber(globe, "Expected mean distance:"), 4067710.91);
+    assert.equal(loggedNumber(globe, "NN ratio:"), 1.9022);
 
     const wide = run(
       averageNearestNeighborTool,
@@ -519,10 +527,23 @@ describe("average nearest neighbor", () => {
       ]),
       {},
     ).messages;
-    // Study area 42,550,157,488,306.9 m² (-179..179, 10..20).
+    // Study area 21,512,789,121,183.1 m² (0..181 across ±180°, 10..20).
     assert.equal(loggedNumber(wide, "Observed mean distance:"), 6128459.07);
-    assert.equal(loggedNumber(wide, "Expected mean distance:"), 1883041.81);
-    assert.equal(loggedNumber(wide, "NN ratio:"), 3.2546);
+    assert.equal(loggedNumber(wide, "Expected mean distance:"), 1338929.58);
+    assert.equal(loggedNumber(wide, "NN ratio:"), 4.5771);
+
+    // The widest gap is left out where it is: here around 0°, so the study area
+    // reaches from 100° across ±180° to -100°, as from 10° to 170°.
+    const area = (west: number, east: number) =>
+      run(
+        averageNearestNeighborTool,
+        pointLayer([
+          [west, 10, {}],
+          [east, 20, {}],
+        ]),
+        {},
+      ).messages;
+    assert.deepEqual(area(100, -100), area(10, 170));
   });
 
   it("skips a point whose latitude is beyond the pole", () => {
@@ -716,6 +737,184 @@ describe("kernel density", () => {
   });
 });
 
+describe("kernel density grid", () => {
+  afterEach(() => setActiveEllipsoidId("earth"));
+
+  /** Density summed over the area of the cells: how many points the surface holds. */
+  function pointsInSurface(cells: Feature[]): number {
+    const toRad = Math.PI / 180;
+    const radiusKm = getActiveMeanRadiusMeters() / 1000;
+    return cells.reduce((total, cell) => {
+      const areas = cellRings(cell).map(([[west, south], , [east, north]]) => {
+        const zone = Math.sin(north * toRad) - Math.sin(south * toRad);
+        return radiusKm ** 2 * (east - west) * toRad * zone;
+      });
+      const area = areas.reduce((sum, part) => sum + part, 0);
+      return total + area * (cell.properties?.["density"] as number);
+    }, 0);
+  }
+
+  const cases: Array<[string, string, Array<[number, number]>, number]> = [
+    ["on the Moon", "moon", [[10, 20]], 20],
+    ["on Mars", "mars", [[10, 20]], 20],
+    [
+      "at high and low latitudes",
+      "earth",
+      [
+        [10, 0],
+        [10, 70],
+      ],
+      400,
+    ],
+    ["around a pole", "earth", [[10, 89]], 400],
+    ["on a pole", "earth", [[10, 90]], 400],
+    ["on the south pole", "earth", [[10, -90]], 50],
+  ];
+  for (const [name, body, coords, bandwidth] of cases) {
+    it(`covers the whole search radius of each point ${name}`, () => {
+      setActiveEllipsoidId(body);
+      const layer = pointLayer(coords.map(([lon, lat]) => [lon, lat, {}]));
+      const { results } = run(kernelDensityTool, layer, { bandwidth, cellSize: bandwidth / 10 });
+      const held = pointsInSurface(results[0].geojson.features);
+      assert.ok(Math.abs(held / coords.length - 1) < 0.03, `${held} of ${coords.length} points`);
+      const corners = results[0].geojson.features.flatMap(cellRings).flat();
+      const lons = corners.map(([lon]) => lon);
+      const north = Math.max(...corners.map(([, lat]) => lat));
+      assert.ok(north <= 90, `a cell up to latitude ${north}`);
+      assert.ok(Math.min(...lons) >= -180 && Math.max(...lons) <= 180, "a cell past ±180°");
+    });
+  }
+
+  it("is sized from the points it uses", () => {
+    const used: Array<[number, number, Record<string, unknown>]> = [
+      [10, 45, { w: 1 }],
+      [10.5, 45.2, { w: 2 }],
+    ];
+    const params = { bandwidth: 50, cellSize: 5, weightField: "w" };
+    const expected = run(kernelDensityTool, pointLayer(used), params);
+    assert.equal(expected.results.length, 1);
+    // A placeholder position, and a point without a weight on another continent.
+    const layer = pointLayer([...used, [9999, 9999, { w: 1 }], [-70, -30, { w: "n/a" }]]);
+    assert.deepEqual(run(kernelDensityTool, layer, params), expected);
+  });
+});
+
+describe("statistics across ±180°", () => {
+  /** A scatter of 40 points, 6° wide, around a longitude on the 20th parallel south. */
+  function scatter(centre: number): GeoLibreLayer {
+    return pointLayer(
+      Array.from({ length: 40 }, (_, i) => {
+        const lon = centre - 3 + ((i * 37) % 40) * 0.15;
+        const t = 1_600_000_000_000 + (i % 5) * 86_400_000;
+        return [lon > 180 ? lon - 360 : lon, -20 + ((i * 11) % 40) * 0.1, { t }];
+      }),
+    );
+  }
+  const cases: Array<[ProcessingAlgorithm, Record<string, unknown>]> = [
+    [averageNearestNeighborTool, {}],
+    [kernelDensityTool, { bandwidth: 100, cellSize: 25 }],
+    [
+      emergingHotSpotTool,
+      { timeField: "t", timeStep: 1, timeStepUnit: "days", cellSize: 100, confidence: "95" },
+    ],
+  ];
+  for (const [tool, params] of cases) {
+    it(`${tool.id} gives the result it gives anywhere else`, () => {
+      const elsewhere = run(tool, scatter(170), params);
+      const across = run(tool, scatter(180), params);
+      assert.deepEqual(across.messages, elsewhere.messages);
+      const cells = (outcome: RunOutcome) => outcome.results.flatMap((r) => r.geojson.features);
+      assert.deepEqual(
+        cells(across).map((cell) => cell.properties),
+        cells(elsewhere).map((cell) => cell.properties),
+      );
+      const lons = cells(across)
+        .flatMap(cellRings)
+        .flat()
+        .map(([lon]) => lon);
+      assert.ok(lons.every((lon) => Math.abs(lon) <= 180));
+    });
+  }
+
+  it("keeps a cell within ±180° when its west edge is just below 180°", () => {
+    for (const lon of [179.99999999999994, 179.99999999999997, 180, -180]) {
+      const layer = pointLayer(
+        [0, 1, 2].map((day) => [lon, day * 0.001, { t: 1_600_000_000_000 + day * 86_400_000 }]),
+      );
+      const { results } = run(emergingHotSpotTool, layer, {
+        timeField: "t",
+        timeStep: 1,
+        timeStepUnit: "days",
+        cellSize: 5,
+        confidence: "95",
+      });
+      const lons = results[0].geojson.features.flatMap(cellRings).flat();
+      assert.ok(
+        lons.every(([x]) => Math.abs(x) <= 180),
+        `cells of ${lon}: ${lons.map(([x]) => x).join(" ")}`,
+      );
+    }
+  });
+
+  it("takes a shape cut at ±180° as one when finding its centroid", () => {
+    const box = (west: number, east: number) => [
+      [
+        [west, 0],
+        [east, 0],
+        [east, 2],
+        [west, 2],
+        [west, 0],
+      ],
+    ];
+    const polygon = (v: number, west: number, east: number): Feature => ({
+      type: "Feature",
+      properties: { v },
+      geometry: { type: "Polygon", coordinates: box(west, east) },
+    });
+    // The centroid of the two parts is at 179.5° (-179.5° for the mirror image),
+    // next to a low value. The mean of their longitudes is 59.5°, next to a high one.
+    for (const [parts, near, far] of [
+      [
+        [box(178, 180), box(-180, -179)],
+        [178, 179],
+        [59, 60],
+      ],
+      [
+        [box(179, 180), box(-180, -178)],
+        [-179, -178],
+        [-60, -59],
+      ],
+      [
+        [box(177.1, 179.1), box(-179.5, -178.5)],
+        [178.5, 179.5],
+        [58.5, 59.5],
+      ],
+      [
+        [box(530, 532), box(-179, -177)],
+        [176, 177],
+        [-4, -3],
+      ],
+    ] as const) {
+      const layer = pointLayer([]);
+      layer.geojson = {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { v: 10 },
+            geometry: { type: "MultiPolygon", coordinates: parts as unknown as Position[][][] },
+          },
+          polygon(0, near[0], near[1]),
+          polygon(10, far[0], far[1]),
+        ],
+      };
+      const { results } = run(localMoransITool, layer, { k: 1, permutations: 99 });
+      // High value with a low neighbor: High-Low.
+      assert.equal(results[0].geojson.features[0].properties?.["v_lisa_q"], 4);
+    }
+  });
+});
+
 describe("emerging hot spot (space-time cube)", () => {
   const DAY_MS = 86_400_000;
   const BASE = 1_600_000_000_000; // fixed epoch (ms) so the cube is deterministic
@@ -748,6 +947,66 @@ describe("emerging hot spot (space-time cube)", () => {
     timeStepUnit: "days",
     confidence: "95",
   };
+
+  it("sizes the cells on the active body", () => {
+    setActiveEllipsoidId("moon");
+    try {
+      const { results } = run(emergingHotSpotTool, spaceTimeLayer(), {
+        ...cubeParams,
+        cellSize: 2,
+      });
+      const [[west, south], , , [, north]] = (results[0].geojson.features[0].geometry as Polygon)
+        .coordinates[0];
+      const height = geodesicDistance([west, south], [west, north]);
+      assert.ok(Math.abs(height - 2000) < 1, `${height} m`);
+    } finally {
+      setActiveEllipsoidId("earth");
+    }
+  });
+
+  it("ends the cells at the pole", () => {
+    const layer = spaceTimeLayer();
+    for (const feature of layer.geojson!.features) {
+      const position = (feature.geometry as Point).coordinates;
+      position[1] += 89.79;
+    }
+    const { results } = run(emergingHotSpotTool, layer, { ...cubeParams, cellSize: 15 });
+    const norths = results[0].geojson.features.map(
+      (cell) => (cell.geometry as Polygon).coordinates[0][2][1],
+    );
+    assert.equal(Math.max(...norths), 90);
+  });
+
+  it("ends the cells within a full turn", () => {
+    const at = (cells: Array<[number, number]>) =>
+      pointLayer(cells.map(([lon, lat], day) => [lon, lat, { t: BASE + day * DAY_MS }]));
+    const spans = (layer: GeoLibreLayer, cellSize: number) =>
+      run(emergingHotSpotTool, layer, { ...cubeParams, cellSize }).results[0].geojson.features.map(
+        (cell) => cellRings(cell).map(([[west], [east]]) => [west, east]),
+      );
+    const nearPole: Array<[number, number]> = [
+      [0, 89.99],
+      [0, 89.995],
+      [0, 89.9999],
+    ];
+    const around = [
+      [0, 180],
+      [-180, 0],
+    ];
+    assert.deepEqual(spans(at(nearPole), 5), [around]);
+    // Longitudes past a full turn are 0, 40 and 41.
+    const unwrapped: Array<[number, number]> = [
+      [0, 0],
+      [400, 0],
+      [401, 0],
+    ];
+    const wrapped: Array<[number, number]> = [
+      [0, 0],
+      [40, 0],
+      [41, 0],
+    ];
+    assert.deepEqual(spans(at(unwrapped), 1000), spans(at(wrapped), 1000));
+  });
 
   it("builds the cube and flags a late-emerging hot spot", () => {
     const { results } = run(emergingHotSpotTool, spaceTimeLayer(), cubeParams);

@@ -1,6 +1,7 @@
 import type { Feature, FeatureCollection, GeoJsonProperties } from "geojson";
 import type { GeoLibreLayer, LayerJoin, LayerVirtualField } from "./types";
 import { featureCollectionToGeoArrow } from "./geoarrow";
+import { isFetchedGeoJson, rememberFetchedGeoJson } from "./remote-geojson";
 import { shouldUseTiledRendering } from "./types";
 import { materializeLayerGeoJson, registerVectorDataset } from "./vector-dataset-store";
 import { applyLayerVirtualFields, stripVirtualFieldColumns } from "./virtual-fields";
@@ -292,6 +293,9 @@ export function applyJoinsToLayer(
   });
   const withVirtual = applyLayerVirtualFields(applied.features, virtualFields);
   const nextGeojson = { ...geojson, features: withVirtual.features };
+  // Every open derives the columns again, so a save can still leave fetched
+  // features out and keep only their URL.
+  if (isFetchedGeoJson(geojson)) rememberFetchedGeoJson(nextGeojson);
   const { geoarrow: _staleGeoarrow, datasetId: _staleDatasetId, ...rest } = layer;
   // For large dataset-backed layers that kept GeoJSON out of Zustand, re-pack
   // the derived result back into VectorDatasetRegistry so joins/virtual fields

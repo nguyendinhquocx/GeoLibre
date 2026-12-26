@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   createEmptyProject,
   DEFAULT_LAYER_STYLE,
   parseLayersFile,
   serializeLayersFile,
+  undo,
   useAppStore,
   type GeoLibreLayer,
 } from "@geolibre/core";
@@ -13,7 +14,9 @@ import {
   useDesktopSettingsStore,
 } from "../apps/geolibre-desktop/src/hooks/useDesktopSettings";
 import {
+  APP_LAYERS_FILE_HOST,
   buildLayersFileContent,
+  fetchStartupLayerData,
   fetchStartupLayerFeatures,
   withStartupLayers,
   type LayersFileHost,
@@ -68,6 +71,12 @@ const host: LayersFileHost = {
   isReloadableLocalFile: (entry) => entry.id === "disk",
   canRefetch: (entry) => entry.id === "url",
 };
+
+const realFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
 
 beforeEach(() => {
   useAppStore.getState().newProject();
@@ -132,6 +141,84 @@ describe("startup layers", () => {
     assert.equal(state.isDirty, false);
     // The fetch is not an undo step.
     assert.equal(useAppStore.temporal.getState().pastStates.length, 0);
+  });
+
+  it("keep their features when an edit made during the fetch is undone", async () => {
+    const bare = { ...fromUrl, geojson: undefined };
+    useAppStore.getState().loadProject({ ...createEmptyProject(), layers: [bare, drawn] }, null);
+    await fetchStartupLayerFeatures(
+      (entry) => !entry.geojson,
+      async () => {
+        useAppStore.getState().setLayerVisibility(drawn.id, false);
+        return { geojson: features, featureCount: 1 };
+      },
+    );
+    undo();
+    const [restored, other] = useAppStore.getState().layers;
+    assert.equal(other?.visible, true);
+    assert.equal(restored?.geojson, features);
+    assert.equal(restored?.metadata.featureCount, 1);
+  });
+
+  it("read a delimited text layer's rows again from its URL", async () => {
+    const url = "https://docs.google.com/spreadsheets/d/1ExampleSheet_id/edit?gid=42#gid=42";
+    const patch = { geojson: features, source: { type: "geojson", url }, sourcePath: url };
+    const metadata = {
+      sourceKind: "delimited-text",
+      delimiter: ",",
+      isTable: false,
+      latitudeField: "lat",
+      longitudeField: "lon",
+    };
+    const stations = layer({ ...patch, id: "stations", name: "Stations", metadata });
+    const geocoded = layer({
+      ...patch,
+      id: "shops",
+      name: "Shops",
+      metadata: { sourceKind: "delimited-text", delimiter: ",", addressColumns: ["street"] },
+    });
+    useAppStore.setState({ layers: [stations, geocoded] });
+    const { content, skipped } = buildLayersFileContent(APP_LAYERS_FILE_HOST);
+    // Nothing can bring geocoded points back without geocoding every row again.
+    assert.deepEqual(skipped, ["Shops"]);
+    assert.equal(content.layers[0]?.geojson, undefined);
+
+    globalThis.fetch = async () => new Response("name,lat,lon,level\nHarbour,53.5,9.9,4\n");
+    useAppStore.getState().loadProject({ ...createEmptyProject(), layers: content.layers }, null);
+    await fetchStartupLayerData(new Set(["stations"]));
+    const loaded = useAppStore.getState().layers[0];
+    assert.deepEqual(loaded?.geojson?.features[0]?.geometry, {
+      type: "Point",
+      coordinates: [9.9, 53.5],
+    });
+    assert.deepEqual(loaded?.metadata.fields, ["name", "lat", "lon", "level"]);
+    assert.equal(loaded?.metadata.featureCount, 1);
+    assert.equal(loaded?.metadata.totalRows, 1);
+    assert.equal(loaded?.metadata.skippedRows, 0);
+    assert.equal(useAppStore.getState().isDirty, false);
+  });
+
+  it("drops a startup fetch when a newer refresh already populated the layer", async () => {
+    const bare = { ...fromUrl, geojson: undefined };
+    const newer = {
+      type: "FeatureCollection" as const,
+      features: [
+        {
+          type: "Feature" as const,
+          geometry: { type: "Point" as const, coordinates: [10, 20] },
+          properties: { version: "newer" },
+        },
+      ],
+    };
+    useAppStore.getState().loadProject({ ...createEmptyProject(), layers: [bare] }, null);
+    await fetchStartupLayerFeatures(
+      (entry) => !entry.geojson,
+      async () => {
+        useAppStore.getState().updateLayer(bare.id, { geojson: newer });
+        return features;
+      },
+    );
+    assert.deepEqual(useAppStore.getState().layers[0]?.geojson, newer);
   });
 
   it("drop a fetch that lands after the workspace changed", async () => {

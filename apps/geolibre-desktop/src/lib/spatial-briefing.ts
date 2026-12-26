@@ -11,6 +11,8 @@
  */
 
 import {
+  bodyLengthToEarth,
+  earthLengthToBody,
   getGeoArrowFeatureProperties,
   isColumnValueValid,
   resolveLayerGeoArrow,
@@ -113,6 +115,10 @@ export interface AreaBriefing {
   readonly promptMarkdown: string;
 }
 
+/**
+ * Metres per degree of latitude on Earth. Convert a length computed with it by
+ * `earthLengthToBody`, and one given on the active body by `bodyLengthToEarth`.
+ */
 const METERS_PER_DEGREE_LAT = 111_320;
 const DEFAULT_BRIEFING_RADIUS_METERS = 1500;
 const MIN_BRIEFING_RADIUS_METERS = 250;
@@ -136,7 +142,7 @@ export function briefingRadiusForViewport(
     const cosLat = Math.max(0.05, Math.cos((midLat * Math.PI) / 180));
     const heightM = latSpan * METERS_PER_DEGREE_LAT;
     const widthM = lonSpan * METERS_PER_DEGREE_LAT * cosLat;
-    const span = Math.min(widthM, heightM);
+    const span = earthLengthToBody(Math.min(widthM, heightM));
     if (Number.isFinite(span) && span > 0) {
       return Math.round(
         Math.max(MIN_BRIEFING_RADIUS_METERS, Math.min(MAX_BRIEFING_RADIUS_METERS, span * 0.15)),
@@ -144,7 +150,7 @@ export function briefingRadiusForViewport(
     }
   }
   if (typeof zoom === "number" && Number.isFinite(zoom)) {
-    const estimated = 40_000_000 / Math.pow(2, zoom + 3);
+    const estimated = earthLengthToBody(40_000_000 / Math.pow(2, zoom + 3));
     return Math.round(
       Math.max(MIN_BRIEFING_RADIUS_METERS, Math.min(MAX_BRIEFING_RADIUS_METERS, estimated)),
     );
@@ -163,7 +169,7 @@ export function radiusToBounds(
 ): readonly [number, number, number, number] {
   const [lng, lat] = center;
   const clampedLat = Math.max(-90, Math.min(90, lat));
-  const r = Math.max(10, radiusMeters);
+  const r = bodyLengthToEarth(Math.max(10, radiusMeters));
   const dLat = r / METERS_PER_DEGREE_LAT;
   const cosLat = Math.max(0.05, Math.cos((clampedLat * Math.PI) / 180));
   const dLng = Math.min(180, r / (METERS_PER_DEGREE_LAT * cosLat));

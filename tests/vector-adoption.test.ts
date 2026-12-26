@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   DEFAULT_LAYER_STYLE,
   projectFromStore,
+  undo,
   useAppStore,
   type GeoLibreLayer,
 } from "@geolibre/core";
@@ -28,6 +29,7 @@ import {
   unwireVectorStoreSync,
   VECTOR_ADOPTION_MAX_FEATURES,
   type VectorAdoptionControl,
+  wireVectorStoreSync,
 } from "../packages/plugins/src/plugins/vector-layer-sync";
 
 function vectorStyle(patch: Partial<VectorLayerStyle> = {}): VectorLayerStyle {
@@ -87,7 +89,7 @@ function fakeControl(infos: VectorLayerInfo[], data: Record<string, FeatureColle
   const control: VectorAdoptionControl & {
     setLayerOpacity: () => void;
     setLayerVisibility: () => void;
-    setLayerStyle: () => void;
+    setLayerStyle: (id: string, style: VectorLayerStyle) => void;
   } = {
     getLayers: () => layers,
     removeLayer: (id) => {
@@ -101,7 +103,11 @@ function fakeControl(infos: VectorLayerInfo[], data: Record<string, FeatureColle
     },
     setLayerOpacity: () => {},
     setLayerVisibility: () => {},
-    setLayerStyle: () => {},
+    // The control draws each point mode with map layers of its own.
+    setLayerStyle: (id, style) => {
+      const index = layers.findIndex((info) => info.id === id);
+      layers[index] = { ...layers[index], style, layerIds: [`${id}-${style.pointMode}`] };
+    },
   };
   return { control, layers, reads, removed };
 }
@@ -208,6 +214,44 @@ describe("adoptVectorControlLayers", () => {
       setHistoryCoalesceMs(coalesceMs);
     }
   });
+
+  const edits: Record<string, (fake: ReturnType<typeof fakeControl>) => void> = {
+    "in the Layers panel": () => useAppStore.getState().setLayerOpacity("vector-1", 0.5),
+    "in the Style panel": () =>
+      useAppStore.getState().setLayerStyle("vector-1", { pointRenderer: "cluster" }),
+    "in the control": ({ control, layers }) => {
+      layers[0] = { ...layers[0], opacity: 0.5 };
+      syncVectorLayersToStore(control as never);
+    },
+  };
+  for (const [place, edit] of Object.entries(edits)) {
+    it(`keeps the layer adopted when an edit made ${place} before the swap is undone`, async () => {
+      const coalesceMs = getHistoryCoalesceMs();
+      setHistoryCoalesceMs(0);
+      try {
+        const fake = fakeControl([vectorInfo()], { "vector-1": points() });
+        syncVectorLayersToStore(fake.control as never);
+        wireVectorStoreSync(fake.control as never);
+        const { opacity, style, metadata } = storeLayer("vector-1");
+        edit(fake);
+        await adoptVectorControlLayers(fake.control);
+        const swapped = storeLayer("vector-1");
+        assert.notDeepEqual([swapped.opacity, swapped.style], [opacity, style]);
+
+        undo();
+        const { vectorState } = metadata;
+        assert.deepEqual(storeLayer("vector-1"), {
+          ...swapped,
+          opacity,
+          style,
+          metadata: { ...swapped.metadata, vectorState },
+        });
+        assert.equal(storeLayer("vector-1").geojson, swapped.geojson);
+      } finally {
+        setHistoryCoalesceMs(coalesceMs);
+      }
+    });
+  }
 
   it("leaves tiled layers with the control without reading them", async () => {
     const info = vectorInfo({ renderMode: "tiles" });

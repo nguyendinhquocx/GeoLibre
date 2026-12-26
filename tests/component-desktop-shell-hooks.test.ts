@@ -1,8 +1,9 @@
-import { act, i18n, mockFetch, useAppStore } from "./helpers/dom";
+import { act, i18n, mockFetch, useAppStore, waitFor } from "./helpers/dom";
 import assert from "node:assert/strict";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import { renderHook } from "@testing-library/react";
 import type { GeoLibreLayer } from "@geolibre/core";
+import type { MapControllerRef } from "../apps/geolibre-desktop/src/components/layout/toolbar/constants";
 import {
   clearDiagnostics,
   getDiagnosticsSnapshot,
@@ -24,6 +25,8 @@ const { useKnowledgeLineOfSightExclusivity } =
   await import("../apps/geolibre-desktop/src/hooks/desktop-shell/useKnowledgeLineOfSightExclusivity");
 const { useProjectUrlSettled } =
   await import("../apps/geolibre-desktop/src/hooks/desktop-shell/useProjectUrlSettled");
+const { useDynamicalArrows } =
+  await import("../apps/geolibre-desktop/src/hooks/desktop-shell/useDynamicalArrows");
 
 const t = i18n.t.bind(i18n);
 
@@ -244,6 +247,107 @@ describe("plugin registry prefetch", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+describe("wind arrows", () => {
+  it("reads them while the project has such a layer and the map draws arrows", async () => {
+    // Every read starts at the catalog, which fails here: the layer then says so.
+    let reads = 0;
+    mockFetch(async () => {
+      reads += 1;
+      return new Response("", { status: 503 });
+    });
+    const logged = mock.method(console, "error", () => {});
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const moveTo = async (lng: number) => {
+      const { setMapView } = useAppStore.getState();
+      act(() => setMapView({ center: [lng, 0], zoom: 5, bbox: [lng - 9, -5, lng + 9, 5] }));
+      await settled();
+    };
+    const store = useAppStore.getState();
+    const controllerRef = { current: null };
+    const { rerender, unmount } = renderHook(
+      ({ generation }) => useDynamicalArrows(controllerRef, generation),
+      { initialProps: { generation: 1 } },
+    );
+    await moveTo(0);
+    assert.equal(reads, 0);
+
+    let layerId = "";
+    act(() => {
+      const slice = { init_time: 0, lead_time: 0 };
+      const dynamicalArrows = { dataset: "gfs", variable: "wind_u_10m", slice };
+      const none = { type: "FeatureCollection" as const, features: [] };
+      layerId = store.addGeoJsonLayer("Wind", none, undefined, null, {
+        metadata: { dynamicalArrows },
+      });
+    });
+    const failure = () =>
+      useAppStore.getState().layers.find(({ id }) => id === layerId)?.connection?.lastError;
+    await waitFor(() => assert.match(failure() ?? "", /Could not read the arrows/));
+    assert.equal(reads, 1);
+    await moveTo(40);
+    assert.equal(reads, 2);
+
+    act(() => store.setPrimaryRenderer("cesium"));
+    await moveTo(80);
+    assert.equal(reads, 2, "the 3D globe draws no arrows");
+    act(() => store.setPrimaryRenderer("mapbox"));
+    await settled();
+    assert.equal(reads, 3);
+    rerender({ generation: 2 });
+    await settled();
+    assert.equal(reads, 4, "a new map can have another scale");
+
+    unmount();
+    await moveTo(120);
+    assert.equal(reads, 4);
+    logged.mock.restore();
+  });
+
+  it("draws winds as moving lines on the map there is now, if its renderer can", async () => {
+    mockFetch(async () => new Response("", { status: 503 }));
+    const logged = mock.method(console, "error", () => {});
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+    /** A map that knows who waits for its terrain to change, as moving lines do. */
+    const newMap = () => {
+      const waiting = new Set<unknown>();
+      return {
+        waiting,
+        getTerrain: () => null,
+        on: (_event: string, listener: unknown) => waiting.add(listener),
+        off: (_event: string, listener: unknown) => waiting.delete(listener),
+      };
+    };
+    let map = newMap();
+    const engine = { getMap: () => map };
+    const controllerRef = { current: engine } as unknown as MapControllerRef;
+    const store = useAppStore.getState();
+    act(() => {
+      store.setPrimaryRenderer("maplibre");
+      const dynamicalArrows = { dataset: "gfs", variable: "wind_u_10m", slice: {}, moving: true };
+      const none = { type: "FeatureCollection" as const, features: [] };
+      store.addGeoJsonLayer("Wind", none, undefined, null, { metadata: { dynamicalArrows } });
+    });
+    const { rerender, unmount } = renderHook(
+      ({ generation }) => useDynamicalArrows(controllerRef, generation),
+      { initialProps: { generation: 1 } },
+    );
+    await waitFor(() => assert.equal(map.waiting.size, 1));
+
+    const before = map;
+    map = newMap();
+    rerender({ generation: 2 });
+    await waitFor(() => assert.equal(map.waiting.size, 1));
+    assert.equal(before.waiting.size, 0);
+
+    // Mapbox has arrows too, but its custom layers are not MapLibre's.
+    act(() => store.setPrimaryRenderer("mapbox"));
+    await settled();
+    assert.equal(map.waiting.size, 0);
+    unmount();
+    logged.mock.restore();
   });
 });
 

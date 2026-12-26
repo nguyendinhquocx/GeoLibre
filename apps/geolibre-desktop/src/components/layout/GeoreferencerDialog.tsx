@@ -134,9 +134,12 @@ export function GeoreferencerDialog({
   const gcpKeyRef = useRef(0);
 
   const affine = useMemo(() => solveAffine(gcps), [gcps]);
+  // The residuals are in metres on the active body, so they change with it.
+  const ellipsoidId = useAppStore((s) => s.preferences.map.ellipsoidId);
   const residuals = useMemo(
     () => (affine ? gcpResidualsMeters(affine, gcps) : null),
-    [affine, gcps],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [affine, gcps, ellipsoidId],
   );
 
   // The dialog keeps its image + GCPs across close/reopen (and after "Add to

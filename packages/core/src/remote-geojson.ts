@@ -8,8 +8,10 @@ import type { GeoLibreLayer } from "./types";
  * Tracked by identity, not by a metadata flag, so nothing about the fetch is
  * persisted: the store replaces `layer.geojson` with a new object on any edit,
  * which drops the layer out of this set and makes a save embed the edited
- * features instead of discarding them. A copy that loses identity some other
- * way (a cloned history snapshot) is likewise embedded — the safe direction.
+ * features instead of discarding them. Joined and virtual columns are no edit,
+ * so `applyJoinsToLayer` puts the collection it derives from a fetched one in
+ * this set as well. A copy that loses identity some other way (a cloned history
+ * snapshot) is likewise embedded — the safe direction.
  */
 const fetchedCollections = new WeakSet<object>();
 

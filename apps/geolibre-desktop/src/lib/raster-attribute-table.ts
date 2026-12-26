@@ -1,7 +1,12 @@
 import {
+  earthAreaToBody,
   type GeoLibreLayer,
+  getActiveEllipsoid,
+  getActiveMeanRadiusMeters,
+  getEllipsoid,
   getVectorColorRamp,
   interpolateColors,
+  meanRadiusMeters,
   normalizeHexColor,
   rgbToHex,
 } from "@geolibre/core";
@@ -39,6 +44,11 @@ export type RasterAttributeTableRecord = {
   rows: RasterAttributeTableRow[];
   /** Approximate area of one pixel in square meters, or null when unknown. */
   pixelAreaM2: number | null;
+  /**
+   * Id of the body `pixelAreaM2` was measured on. Only a geographic raster has
+   * it: its pixels are degrees, so their area depends on the body.
+   */
+  pixelAreaBody?: string;
 };
 
 /** A row read from a GDAL PAM raster attribute table (`.aux.xml`). */
@@ -265,15 +275,16 @@ const GT_MODEL_TYPE_PROJECTED = 1;
 const GT_MODEL_TYPE_GEOGRAPHIC = 2;
 const LINEAR_UNIT_METER = 9001;
 
-/** Meters per degree of latitude / of longitude at the equator (WGS84 mean). */
+/** Meters on Earth per degree of latitude / of longitude at the equator (WGS84 mean). */
 const METERS_PER_DEG_LAT = 111132;
 const METERS_PER_DEG_LON = 111320;
 
 /**
  * Approximate area of one pixel in square meters, from the raster's
  * georeferencing. Projected rasters in meters use the resolution directly;
- * geographic rasters scale degrees by the raster's center latitude. Other or
- * unknown units return null (the table then shows counts without areas).
+ * geographic rasters scale degrees by the raster's center latitude, on the
+ * active body. Other or unknown units return null (the table then shows counts
+ * without areas).
  *
  * @param info - The raster's resolution, origin Y, height, GeoKeys and south-up
  *   flag (the fields `readRasterData` provides): `resY` is positive, `originY`
@@ -300,9 +311,31 @@ export function pixelAreaSquareMeters(info: {
     const centerLat = info.flipY ? info.originY + halfSpan : info.originY - halfSpan;
     if (!Number.isFinite(centerLat) || Math.abs(centerLat) > 90) return null;
     const metersPerDegLon = METERS_PER_DEG_LON * Math.cos((centerLat * Math.PI) / 180);
-    return Math.abs(info.resX * metersPerDegLon * info.resY * METERS_PER_DEG_LAT);
+    return earthAreaToBody(Math.abs(info.resX * metersPerDegLon * info.resY * METERS_PER_DEG_LAT));
   }
   return null;
+}
+
+/** The pixel area of a raster as the table stores it, with the body it holds for. */
+export function measurePixelArea(
+  info: Parameters<typeof pixelAreaSquareMeters>[0],
+): Pick<RasterAttributeTableRecord, "pixelAreaM2" | "pixelAreaBody"> {
+  const pixelAreaM2 = pixelAreaSquareMeters(info);
+  const geographic = Number(info.geoKeys.GTModelTypeGeoKey) === GT_MODEL_TYPE_GEOGRAPHIC;
+  if (pixelAreaM2 === null || !geographic) return { pixelAreaM2 };
+  return { pixelAreaM2, pixelAreaBody: getActiveEllipsoid().id };
+}
+
+/**
+ * Square meters per pixel of a stored table on the active body, which may not be
+ * the one the table was computed on.
+ */
+export function tablePixelAreaM2(
+  record: Pick<RasterAttributeTableRecord, "pixelAreaM2" | "pixelAreaBody">,
+): number | null {
+  if (record.pixelAreaM2 === null || !record.pixelAreaBody) return record.pixelAreaM2;
+  const measuredRadius = meanRadiusMeters(getEllipsoid(record.pixelAreaBody));
+  return record.pixelAreaM2 * (getActiveMeanRadiusMeters() / measuredRadius) ** 2;
 }
 
 // --- Row seeding ------------------------------------------------------------
@@ -386,7 +419,10 @@ export function savedRasterAttributeTable(layer: GeoLibreLayer): RasterAttribute
     candidate.pixelAreaM2 > 0
       ? candidate.pixelAreaM2
       : null;
-  return { band, rows, pixelAreaM2 };
+  if (pixelAreaM2 === null || typeof candidate.pixelAreaBody !== "string") {
+    return { band, rows, pixelAreaM2 };
+  }
+  return { band, rows, pixelAreaM2, pixelAreaBody: candidate.pixelAreaBody };
 }
 
 // --- Symbology --------------------------------------------------------------

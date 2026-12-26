@@ -1,6 +1,5 @@
-import bbox from "@turf/bbox";
 import centroid from "@turf/centroid";
-import { featureCollection, polygon as turfPolygon } from "@turf/helpers";
+import { feature as turfFeature, featureCollection } from "@turf/helpers";
 import type { Feature, FeatureCollection, Geometry, MultiPolygon, Polygon } from "geojson";
 import {
   geodesicDistance,
@@ -11,10 +10,11 @@ import {
 } from "@geolibre/core/geodesic";
 import { UnitSphereKdTree, chordSqToCentralAngle } from "./spatial-index";
 import {
-  computeGeoArrowBBox,
+  antimeridianAwareBbox,
   getActiveEllipsoid,
   getActiveMeanRadiusMeters,
-  horizontalBbox,
+  partLongitudeIntervals,
+  shortestLongitudeExtent,
   type GeoLibreLayer,
 } from "@geolibre/core/worker-safe";
 import {
@@ -27,6 +27,7 @@ import {
   materializeSourceFeatures,
   readGeoArrowNumericColumn,
   resolveLayerVectorSource,
+  partTurns,
   type LayerVectorSource,
 } from "./geoarrow-input";
 import type {
@@ -77,6 +78,14 @@ function activeMeanRadiusKm(): number {
   return getActiveMeanRadiusMeters() / 1000;
 }
 
+/**
+ * Kilometres per degree of latitude on the project's active body, on the same
+ * sphere the haversine helper uses.
+ */
+function kmPerDegreeLat(): number {
+  return (activeMeanRadiusKm() * Math.PI) / 180;
+}
+
 const WEIGHTS_TYPE_OPTIONS = [
   { value: "knn", label: "K nearest neighbors" },
   { value: "distance", label: "Distance band" },
@@ -96,6 +105,45 @@ function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): nu
     Math.sin(dLat / 2) ** 2 +
     Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) ** 2;
   return 2 * activeMeanRadiusKm() * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+/**
+ * Change the longitudes in place to lie on the shortest arc that holds them
+ * all, so points on both sides of ±180° lie next to each other in a grid. The
+ * arc may end past 180°. Points that don't get closer that way keep their
+ * longitude.
+ */
+function joinAcrossAntimeridian(points: Array<{ lon: number }>): void {
+  const arc = shortestLongitudeExtent(points.map(({ lon }): [number, number] => [lon, lon]));
+  if (!arc) return;
+  for (const point of points) {
+    // The margin keeps a point at the start of the arc there when rounding puts it just before.
+    point.lon -= 360 * Math.floor((point.lon - arc[0] + 1e-9) / 360);
+  }
+}
+
+/** A grid cell with its longitudes within ±180°, in two parts if it lies across it. */
+function cellGeometry(
+  west: number,
+  south: number,
+  east: number,
+  north: number,
+): Polygon | MultiPolygon {
+  const ring = (from: number, to: number) => [
+    [
+      [from, south],
+      [to, south],
+      [to, north],
+      [from, north],
+      [from, south],
+    ],
+  ];
+  const turn = 360 * Math.floor((west + 180) / 360);
+  // Just below 180° the sum above rounds up to a full turn.
+  const start = Math.max(-180, west - turn);
+  const end = east - turn;
+  if (end <= 180) return { type: "Polygon", coordinates: ring(start, end) };
+  return { type: "MultiPolygon", coordinates: [ring(start, 180), ring(-180, end - 360)] };
 }
 
 /** Standard-normal CDF via an Abramowitz-Stegun erf approximation. */
@@ -121,13 +169,16 @@ function twoSidedP(z: number): number {
  * zero. Turf's `centroid` is the mean of the vertices, which a finely drawn
  * stretch of boundary pulls toward itself: kilometres off for an irregular
  * municipality, sometimes outside it, so its neighbors would be the wrong ones.
+ * Parts on both sides of ±180° count as next to each other, not as on opposite
+ * sides of the map, which would put the centroid near 0°.
  */
 function polygonCentroid(geometry: Polygon | MultiPolygon): [number, number] | null {
   const polygons = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
+  const turns = polygons.length > 1 ? partTurns(partLongitudeIntervals(geometry)) : null;
   let totalArea = 0;
   let weightedX = 0;
   let weightedY = 0;
-  for (const rings of polygons) {
+  for (const [part, rings] of polygons.entries()) {
     // Each part sums relative to its own first vertex, which keeps precision for
     // small parts: raw lon/lat products round away most of their area.
     const [originX, originY] = rings[0][0];
@@ -159,11 +210,12 @@ function polygonCentroid(geometry: Polygon | MultiPolygon): [number, number] | n
     });
     // Parts combine by area: a part's area times its centroid, back in lon/lat.
     totalArea += signedArea;
-    weightedX += originX * signedArea + sumX;
+    weightedX += (originX + (turns?.[part] ?? 0)) * signedArea + sumX;
     weightedY += originY * signedArea + sumY;
   }
   if (!(Math.abs(totalArea) > 0)) return null;
-  const point: [number, number] = [weightedX / totalArea, weightedY / totalArea];
+  const lon = weightedX / totalArea;
+  const point: [number, number] = [turns && lon > 180 ? lon - 360 : lon, weightedY / totalArea];
   return Number.isFinite(point[0]) && Number.isFinite(point[1]) ? point : null;
 }
 
@@ -912,11 +964,18 @@ export const averageNearestNeighborTool: ProcessingAlgorithm = {
 
     // Study area = bounding-box area (m²) of the input extent, over the features
     // measured above, so one left out by `featureCoords` cannot stretch it.
-    const extentBox = source.geoarrow
-      ? geoArrowSubsetBBox(source.geoarrow, locatedIndices)
-      : horizontalBbox(
-          bbox(featureCollection(locatedIndices.map((i) => source.geojson!.features[i]))),
-        );
+    // A layer on both sides of ±180° gets the box across it, not one around the
+    // globe, which would make any points look clustered.
+    let extentBox = source.geoarrow ? geoArrowSubsetBBox(source.geoarrow, locatedIndices) : null;
+    if (!extentBox || extentBox[2] - extentBox[0] > 180) {
+      extentBox = antimeridianAwareBbox(
+        featureCollection(
+          source.geojson
+            ? locatedIndices.map((i) => source.geojson!.features[i])
+            : materializeSourceFeatures(source, locatedIndices),
+        ),
+      );
+    }
     if (!extentBox) {
       ctx.log("Error: the layer has no usable extent.");
       return;
@@ -1053,25 +1112,40 @@ export const kernelDensityTool: ProcessingAlgorithm = {
       return;
     }
 
-    // Build a grid over the point extent, padded by one bandwidth so the
-    // kernel tails near the edges are represented.
-    const extentBox = source.geoarrow
-      ? computeGeoArrowBBox(source.geoarrow)
-      : horizontalBbox(bbox(source.geojson!));
-    if (!extentBox) {
-      ctx.log("Error: the layer has no usable extent.");
-      return;
+    joinAcrossAntimeridian(points);
+
+    // Build a grid over the extent of the points used, so one left out above
+    // cannot stretch it, padded by one bandwidth so the kernel tails near the
+    // edges are represented.
+    let west = Infinity;
+    let south = Infinity;
+    let east = -Infinity;
+    let north = -Infinity;
+    for (const { lon, lat } of points) {
+      if (lon < west) west = lon;
+      if (lon > east) east = lon;
+      if (lat < south) south = lat;
+      if (lat > north) north = lat;
     }
-    const [west, south, east, north] = extentBox;
-    const midLat = (south + north) / 2;
-    const kmPerDegLat = 111.32;
-    const kmPerDegLon = 111.32 * Math.cos((midLat * Math.PI) / 180) || 1e-6;
-    const padLon = bandwidth / kmPerDegLon;
+    const toRad = Math.PI / 180;
+    const kmPerDegLat = kmPerDegreeLat();
     const padLat = bandwidth / kmPerDegLat;
+    // A circle spans the most degrees of longitude around the point nearest a
+    // pole: asin(sin r / cos lat) to each side, or all of them once it holds the
+    // pole.
+    const poleward = Math.max(Math.abs(south), Math.abs(north));
+    const padLon =
+      poleward + padLat < 90
+        ? Math.asin(Math.min(1, Math.sin(padLat * toRad) / Math.cos(poleward * toRad))) / toRad
+        : 180;
     const minLon = west - padLon;
-    const maxLon = east + padLon;
-    const minLat = south - padLat;
-    const maxLat = north + padLat;
+    const maxLon = Math.min(east + padLon, minLon + 360);
+    const minLat = Math.max(south - padLat, -90);
+    const maxLat = Math.min(north + padLat, 90);
+    // Every row has the width a cell takes at the grid's middle latitude, so cells
+    // are narrower on the ground toward a pole. That latitude stays below 90° even
+    // for a point on a pole, so the width is finite.
+    const kmPerDegLon = kmPerDegLat * Math.cos(((minLat + maxLat) / 2) * toRad);
     const cellLon = cellSize / kmPerDegLon;
     const cellLat = cellSize / kmPerDegLat;
     const cols = Math.max(1, Math.ceil((maxLon - minLon) / cellLon));
@@ -1092,11 +1166,12 @@ export const kernelDensityTool: ProcessingAlgorithm = {
     let maxDensity = 0;
     for (let r = 0; r < rows; r++) {
       const cellSouth = minLat + r * cellLat;
-      const cellNorth = cellSouth + cellLat;
+      const cellNorth = Math.min(cellSouth + cellLat, 90);
       const centerLat = (cellSouth + cellNorth) / 2;
       for (let c = 0; c < cols; c++) {
         const cellWest = minLon + c * cellLon;
-        const cellEast = cellWest + cellLon;
+        // A grid around a pole ends where it began, not on top of its first column.
+        const cellEast = Math.min(cellWest + cellLon, minLon + 360);
         const centerLon = (cellWest + cellEast) / 2;
         let density = 0;
         for (const point of points) {
@@ -1108,18 +1183,7 @@ export const kernelDensityTool: ProcessingAlgorithm = {
         if (density <= 0) continue;
         if (density > maxDensity) maxDensity = density;
         cells.push(
-          turfPolygon(
-            [
-              [
-                [cellWest, cellSouth],
-                [cellEast, cellSouth],
-                [cellEast, cellNorth],
-                [cellWest, cellNorth],
-                [cellWest, cellSouth],
-              ],
-            ],
-            { density },
-          ),
+          turfFeature(cellGeometry(cellWest, cellSouth, cellEast, cellNorth), { density }),
         );
       }
     }
@@ -1535,6 +1599,8 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       return;
     }
 
+    joinAcrossAntimeridian(events);
+
     // Spatial extent → fishnet dimensions (km→degrees via the mid-latitude).
     let minLon = Infinity;
     let minLat = Infinity;
@@ -1561,8 +1627,8 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
       return;
     }
     const midLat = (minLat + maxLat) / 2;
-    const kmPerDegLat = 111.32;
-    const kmPerDegLon = 111.32 * Math.cos((midLat * Math.PI) / 180) || 1e-6;
+    const kmPerDegLat = kmPerDegreeLat();
+    const kmPerDegLon = kmPerDegLat * Math.cos((midLat * Math.PI) / 180) || 1e-6;
     const cellLon = cellSizeKm / kmPerDegLon;
     const cellLat = cellSizeKm / kmPerDegLat;
     const cols = Math.max(1, Math.ceil((maxLon - minLon) / cellLon));
@@ -1670,31 +1736,21 @@ export const emergingHotSpotTool: ProcessingAlgorithm = {
         const { pattern, bin } = emergingPattern(zSeries, crit, mk, alpha);
         patternCounts.set(pattern, (patternCounts.get(pattern) ?? 0) + 1);
         const cellWest = minLon + col * cellLon;
-        const cellEast = cellWest + cellLon;
+        // Near a pole a cell can come out wider than a full turn.
+        const cellEast = Math.min(cellWest + cellLon, minLon + 360);
         const cellSouth = minLat + row * cellLat;
-        const cellNorth = cellSouth + cellLat;
+        const cellNorth = Math.min(cellSouth + cellLat, 90);
         cells.push(
-          turfPolygon(
-            [
-              [
-                [cellWest, cellSouth],
-                [cellEast, cellSouth],
-                [cellEast, cellNorth],
-                [cellWest, cellNorth],
-                [cellWest, cellSouth],
-              ],
-            ],
-            {
-              pattern,
-              pattern_bin: bin,
-              total: Number(cellTotal[i].toFixed(4)),
-              time_steps: timeSteps,
-              mk_tau: Number(mk.tau.toFixed(4)),
-              mk_z: Number(mk.z.toFixed(4)),
-              mk_p: Number(mk.p.toFixed(4)),
-              final_gi_z: Number(zSeries[timeSteps - 1].toFixed(4)),
-            },
-          ),
+          turfFeature(cellGeometry(cellWest, cellSouth, cellEast, cellNorth), {
+            pattern,
+            pattern_bin: bin,
+            total: Number(cellTotal[i].toFixed(4)),
+            time_steps: timeSteps,
+            mk_tau: Number(mk.tau.toFixed(4)),
+            mk_z: Number(mk.z.toFixed(4)),
+            mk_p: Number(mk.p.toFixed(4)),
+            final_gi_z: Number(zSeries[timeSteps - 1].toFixed(4)),
+          }),
         );
       }
     }

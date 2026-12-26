@@ -49,6 +49,7 @@ import {
   publishLayerLabels,
   styleLayerLabel,
 } from "./layer-labels";
+import { keepNearestHiddenPoints } from "./hidden-points";
 import { mapboxSourceId } from "./style-layer-ids";
 import { unregisterAllGeoJsonVtSourcesForOwner } from "./geojson-vt-protocol";
 import { ensureGeneratedImageHandler } from "./generated-images";
@@ -984,17 +985,14 @@ export class MapboxEngine implements MapEngine {
     const entries: Array<readonly [string, string]> = [];
     for (const layer of layers) {
       const prefix = `${mapboxSourceId(layer.id)}-`;
-      // Companion layers (masks, generator shapes, decorations, dedup labels)
-      // are not the layer's own, so no control lists them, as on MapLibre.
-      const planned =
-        this.plans
-          .get(layer.id)
-          ?.layers.filter((spec) => !isInternalMapboxLayer(spec))
-          .map((spec) => spec.id) ?? [];
+      const planned = this.plans.get(layer.id)?.layers ?? [];
+      const companions = new Set(planned.filter(isInternalMapboxLayer).map((spec) => spec.id));
       const native = Array.isArray(layer.metadata?.nativeLayerIds)
         ? layer.metadata.nativeLayerIds.filter((id): id is string => typeof id === "string")
         : [];
-      const own = [...new Set([...planned, ...native])].filter((id) => present.has(id));
+      const own = [...new Set([...planned.map((spec) => spec.id), ...native])].filter((id) =>
+        present.has(id),
+      );
       for (const id of own) {
         // The kind is the last segment either way —
         // `geolibre-mapbox-<layerId>-<sourceLayer>-<kind>` for a layer this
@@ -1002,7 +1000,11 @@ export class MapboxEngine implements MapEngine {
         // only adopted. Taking it from the id in both cases is what lets a
         // plugin that registered several native layers get a distinct name per
         // row, as MapLibre's `nativeLayerSuffix` does for the same case.
-        const suffix = (id.startsWith(prefix) ? id.slice(prefix.length) : id).split("-").pop();
+        // Companions (the mask, generated shapes, decorations) name their kind in
+        // two segments, `generator-fill`; on any other layer the first of the two
+        // is the source layer, which may itself be called "generator".
+        const segments = (id.startsWith(prefix) ? id.slice(prefix.length) : id).split("-");
+        const suffix = segments.slice(companions.has(id) ? -2 : -1).join("-");
         entries.push([id, styleLayerLabel(layer, suffix, own.length)]);
       }
     }
@@ -1560,7 +1562,11 @@ export class MapboxEngine implements MapEngine {
     const queryIds = ids.map((s) => s.id).filter((id) => map.getLayer(id));
     if (!queryIds.length) return [];
     const seen = new Set<string>();
-    return map.queryRenderedFeatures(map.project(lngLat), { layers: queryIds }).flatMap((f) => {
+    const found = keepNearestHiddenPoints(
+      map.queryRenderedFeatures(map.project(lngLat), { layers: queryIds }),
+      { lng: lngLat[0], lat: lngLat[1] },
+    );
+    return found.flatMap((f) => {
       const id = byId.get(f.layer?.id ?? "");
       if (!id) return [];
       const featureId = this.featureIdForLayer(id, f);
@@ -1589,15 +1595,16 @@ export class MapboxEngine implements MapEngine {
       : [];
     if (!queryIds.length) return null;
     const queryable = new Set(queryIds);
-    const feature = map
-      .queryRenderedFeatures(
-        [
-          [point.x - 4, point.y - 4],
-          [point.x + 4, point.y + 4],
-        ],
-        { layers: queryIds },
-      )
-      .find((candidate) => queryable.has(candidate.layer?.id ?? ""));
+    const found = map.queryRenderedFeatures(
+      [
+        [point.x - 4, point.y - 4],
+        [point.x + 4, point.y + 4],
+      ],
+      { layers: queryIds },
+    );
+    const feature = keepNearestHiddenPoints(found, map.unproject([point.x, point.y])).find(
+      (candidate) => queryable.has(candidate.layer?.id ?? ""),
+    );
     return feature ? this.featureIdForLayer(layerId, feature) : null;
   }
   /**

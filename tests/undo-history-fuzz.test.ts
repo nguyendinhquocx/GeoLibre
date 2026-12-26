@@ -32,6 +32,7 @@ import {
   setHistoryCoalesceMs,
   setMaxHistoryFeatureCount,
 } from "../packages/core/src/history";
+import { geojsonLayer } from "./helpers/layer-fixtures";
 
 interface FuzzOptions {
   /** First PRNG seed; each run continues the same stream. */
@@ -44,6 +45,8 @@ interface FuzzOptions {
   maxFeatures?: number;
   /** Mix in background edits made through `withoutHistory`. */
   backgroundRefreshes?: boolean;
+  /** Mix in layers added without features, which load in through `withoutHistory`. */
+  lateFeatures?: boolean;
 }
 
 /** mulberry32: small, fast, and the same sequence on every platform. */
@@ -69,11 +72,19 @@ function snapshot(): string {
   );
 }
 
+type SnapshotLayer = { id: string; opacity: number; features: Feature[] | null };
+
+/** Give `features` to a layer that a model snapshot holds without any. */
+function fillSnapshot(state: string, id: string, features: Feature[]): string {
+  const layers = JSON.parse(state) as SnapshotLayer[];
+  for (const layer of layers) if (layer.id === id) layer.features ??= features;
+  return JSON.stringify(layers);
+}
+
 /** Point at the first layer and feature where two snapshots differ. */
 function describeDifference(expected: string, actual: string): string {
-  type Layer = { id: string; opacity: number; features: Feature[] | null };
-  const want = JSON.parse(expected) as Layer[];
-  const got = JSON.parse(actual) as Layer[];
+  const want = JSON.parse(expected) as SnapshotLayer[];
+  const got = JSON.parse(actual) as SnapshotLayer[];
   if (want.length !== got.length) {
     return `expected ${want.length} layers, got ${got.length}`;
   }
@@ -127,6 +138,9 @@ function runFuzz(options: FuzzOptions): string | null {
     type: "FeatureCollection",
     features: Array.from({ length: count }, makeFeature),
   });
+
+  /** The layer whose features the last op loaded in, for the model to fill. */
+  let arrived: { id: string; features: Feature[] } | null = null;
 
   type Op = { name: string; tracked: boolean; run: () => boolean };
   const pickOp = (): Op => {
@@ -241,6 +255,35 @@ function runFuzz(options: FuzzOptions): string | null {
         },
       });
     }
+    // Features that load in are not an edit either, but undo must not take them
+    // back out: every step that holds the layer without features gets them.
+    if (options.lateFeatures) {
+      ops.push(
+        {
+          name: "addWaitingLayer",
+          tracked: true,
+          run: () => {
+            if (ids.length >= 3) return false;
+            const name = `L${nextFeatureId++}`;
+            const source = { type: "geojson", data: `https://data.example/${name}.geojson` };
+            useAppStore.getState().addLayer(geojsonLayer({ id: name, source, geojson: undefined }));
+            return true;
+          },
+        },
+        {
+          name: "featuresArrive",
+          tracked: false,
+          run: () => {
+            const waiting = useAppStore.getState().layers.find((layer) => !layer.geojson);
+            if (!waiting) return false;
+            const geojson = makeCollection(2 + pick(5));
+            withoutHistory(() => useAppStore.getState().updateLayer(waiting.id, { geojson }));
+            arrived = { id: waiting.id, features: geojson.features };
+            return true;
+          },
+        },
+      );
+    }
     return ops[pick(ops.length)];
   };
 
@@ -281,9 +324,16 @@ function runFuzz(options: FuzzOptions): string | null {
           const before = present;
           const layersBefore = useAppStore.getState().layers;
           const depthBefore = useAppStore.temporal.getState().pastStates.length;
+          arrived = null;
           if (!op.run()) {
             log.push(`${name}(skipped)`);
             continue;
+          }
+          if (arrived) {
+            const { id, features } = arrived as { id: string; features: Feature[] };
+            for (const stack of [past, future]) {
+              stack.forEach((state, i) => (stack[i] = fillSnapshot(state, id, features)));
+            }
           }
           const layersAfter = useAppStore.getState().layers;
           // zundo records whenever a layer object changes identity, even for an
@@ -354,9 +404,20 @@ describe("op-based undo history matches a full-snapshot model", () => {
     assert.equal(runFuzz({ seed: 2, runs: 60, steps: 50, backgroundRefreshes: true }), null);
   });
 
+  it("with features that load in after a layer was added", () => {
+    assert.equal(runFuzz({ seed: 5, runs: 120, steps: 50, lateFeatures: true }), null);
+  });
+
   it("with consecutive edits coalesced into bursts", () => {
     assert.equal(
-      runFuzz({ seed: 3, runs: 60, steps: 50, coalesce: true, backgroundRefreshes: true }),
+      runFuzz({
+        seed: 3,
+        runs: 60,
+        steps: 50,
+        coalesce: true,
+        backgroundRefreshes: true,
+        lateFeatures: true,
+      }),
       null,
     );
   });
@@ -369,6 +430,7 @@ describe("op-based undo history matches a full-snapshot model", () => {
         steps: 50,
         maxFeatures,
         backgroundRefreshes: true,
+        lateFeatures: true,
       });
       // A custom message replaces the generated diff, so carry the report in it.
       assert.equal(failure, null, failure ? `maxFeatures ${maxFeatures}\n${failure}` : undefined);

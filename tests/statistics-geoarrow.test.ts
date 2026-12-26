@@ -253,6 +253,25 @@ describe("GeoArrowBatch spatial statistics parity", () => {
     }
   }
 
+  for (const mode of ["columnar", "rows", "dataset"] as const) {
+    it(`average-nearest-neighbor matches GeoJSON across ±180° on GeoArrow (${mode})`, async () => {
+      const points = richPointCollection();
+      for (const { geometry } of points.features) {
+        if (geometry.type !== "Point") continue;
+        const lon = geometry.coordinates[0] + 179.95;
+        geometry.coordinates[0] = lon > 180 ? lon - 360 : lon;
+      }
+      const params = { layer: "pts" };
+      const jsonLayer = makeGeoJsonLayer("pts", "Points", points);
+      const arrowLayer = makeGeoArrowLayer("pts", "Points", points, mode);
+      const expected = await runTool(averageNearestNeighborTool, [jsonLayer], params);
+      const actual = await runTool(averageNearestNeighborTool, [arrowLayer], params);
+      assert.deepEqual(actual, expected);
+      // The same grid of points as away from ±180°, where it is dispersed.
+      assert.ok(actual.logs.some((line) => /Pattern: +dispersed/.test(line)));
+    });
+  }
+
   for (const tool of [globalMoransITool, localMoransITool]) {
     for (const mode of ["columnar", "rows", "dataset"] as const) {
       it(`${tool.id} matches GeoJSON bit-for-bit on GeoArrow (${mode})`, async () => {
@@ -409,6 +428,47 @@ describe("GeoArrowBatch spatial statistics parity", () => {
       expected.results[0].geojson.features.map((f) => f.properties),
     );
     assert.equal(actual.results[0].geojson.features.length, 4);
+
+    // Parts on both sides of ±180° have their centroid there, cut or not. Parts
+    // that are closer the other way round keep the mean of their longitudes.
+    const parts = (...boxes: Array<[number, number]>): Feature<MultiPolygon> => ({
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "MultiPolygon",
+        coordinates: boxes.map(
+          ([west, east]) => (squareFeature(west, 0, east, 2, {}).geometry as Polygon).coordinates,
+        ),
+      },
+    });
+    const splitBatch = featureCollectionToGeoArrow(
+      {
+        type: "FeatureCollection",
+        features: [
+          parts([178, 180], [-180, -179]),
+          parts([179, 180], [-180, -178]),
+          parts([177, 179], [-179.5, -178.5]),
+          parts([177.1, 179.1], [-179.5, -178.5]),
+          parts([530, 532], [-179, -177]),
+          parts([80, 82], [-82, -80]),
+        ],
+      },
+      { columnar: true },
+    );
+    assert.ok(splitBatch);
+    const splitCoords = geoArrowFeatureCoords(splitBatch);
+    assert.deepEqual(splitCoords.slice(0, 3), [
+      [179.5, 1],
+      [-179.5, 1],
+      [179, 1],
+    ]);
+    assert.ok(splitCoords[3]);
+    assert.ok(Math.abs(splitCoords[3][0] - (178.1 * 2 + 181) / 3) < 1e-12);
+    assert.equal(splitCoords[3][1], 1);
+    assert.deepEqual(splitCoords.slice(4), [
+      [176.5, 1],
+      [0, 1],
+    ]);
 
     // Pure Polygon collection (holes + zero-area fallback) matches end-to-end.
     const purePolyFc: FeatureCollection = {

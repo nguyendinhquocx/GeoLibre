@@ -4,8 +4,8 @@ import {
   rememberFetchedGeoJson,
   remoteGeoJsonUrl,
   type RemoteGeoJsonLayer,
+  runQuietly,
   useAppStore,
-  withoutHistory,
   type GeoLibreLayer,
 } from "@geolibre/core";
 import type { FeatureCollection } from "geojson";
@@ -80,14 +80,10 @@ export async function restoreRemoteGeoJsonLayers(): Promise<void> {
     try {
       const geojson = await fetchWithDeadline(url);
       if (!isStillWaiting(layer)) return;
-      // Loading what the file references is part of opening it: not an undo
-      // step, and not an unsaved change (as in fetchStartupLayerFeatures).
-      withoutHistory(() => {
-        const wasDirty = useAppStore.getState().isDirty;
-        useAppStore.getState().updateLayer(layer.id, { geojson: rememberFetchedGeoJson(geojson) });
-        if (!wasDirty) useAppStore.setState({ isDirty: false });
-      });
-      rememberDerivedGeoJson(layer.id, geojson);
+      // Loading what the file references is part of opening it, not an edit.
+      runQuietly(() =>
+        useAppStore.getState().updateLayer(layer.id, { geojson: rememberFetchedGeoJson(geojson) }),
+      );
     } catch (error) {
       // A request from a project that has since been replaced, or for a
       // layer removed meanwhile, has no one left to warn.
@@ -101,22 +97,6 @@ export async function restoreRemoteGeoJsonLayers(): Promise<void> {
     while (next < pending.length) await restoreOne(pending[next++]);
   };
   await Promise.all(Array.from({ length: Math.min(RESTORE_CONCURRENCY, pending.length) }, worker));
-}
-
-/**
- * Keep a layer counted as fetched after the store re-derives its features.
- *
- * Writing `geojson` re-applies a layer's joins and virtual fields, which
- * yields a new collection. That collection is still just the download plus
- * derived columns (rebuilt on every open), so it is marked too; otherwise the
- * next save would embed it and drop the URL reference.
- *
- * @param layerId - The layer just written.
- * @param fetched - The collection that was written.
- */
-function rememberDerivedGeoJson(layerId: string, fetched: FeatureCollection): void {
-  const current = useAppStore.getState().layers.find((entry) => entry.id === layerId)?.geojson;
-  if (current && current !== fetched) rememberFetchedGeoJson(current);
 }
 
 /**

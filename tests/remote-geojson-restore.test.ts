@@ -3,10 +3,12 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import type { FeatureCollection } from "geojson";
 import type { AddLayerSpec } from "../packages/embed/src";
 import {
+  clearHistory,
   isFetchedGeoJson,
   projectFromStore,
   rememberFetchedGeoJson,
   remoteGeoJsonUrl,
+  undo,
   useAppStore,
   type GeoLibreLayer,
 } from "../packages/core/src";
@@ -23,13 +25,13 @@ import * as notifyModule from "../apps/geolibre-desktop/src/lib/notify";
 
 const BASE = "https://app.example/geolibre/";
 
-function collection(name: string): FeatureCollection {
+function collection(name: string, columns: Record<string, unknown> = {}): FeatureCollection {
   return {
     type: "FeatureCollection",
     features: [
       {
         type: "Feature",
-        properties: { name },
+        properties: { name, ...columns },
         geometry: { type: "Point", coordinates: [-93.4, 41.9] },
       },
     ],
@@ -132,6 +134,31 @@ describe("saving a fetched GeoJSON layer", () => {
     assert.deepEqual(projectFromStore(useAppStore.getState()).layers[0].geojson, edited);
   });
 
+  it("keeps the URL reference when joined and virtual columns are added", () => {
+    const store = useAppStore.getState();
+    store.addLayer(layer({ geojson: rememberFetchedGeoJson(collection("a")) }));
+    store.addLayer(layer({ id: "table", geojson: collection("a", { pop: 1 }) }));
+    store.setLayerJoins("fields", [
+      { id: "j", joinLayerId: "table", joinField: "name", targetField: "name" },
+    ]);
+    store.setLayerVirtualFields("fields", [
+      { id: "v", name: "double", expression: '["*", ["get", "pop"], 2]' },
+    ]);
+    store.updateLayer("table", { geojson: collection("a", { pop: 2 }) });
+    const properties = (geojson?: FeatureCollection) => geojson?.features[0].properties;
+    assert.deepEqual(properties(useAppStore.getState().layers[0].geojson), {
+      name: "a",
+      pop: 2,
+      double: 4,
+    });
+    assert.equal(projectFromStore(useAppStore.getState()).layers[0].geojson, undefined);
+
+    // An edit to the layer's own rows is not in the download.
+    store.updateLayer("fields", { geojson: collection("edited") });
+    const saved = projectFromStore(useAppStore.getState()).layers[0];
+    assert.equal(properties(saved.geojson)?.name, "edited");
+  });
+
   it("still embeds inline features that were never fetched", () => {
     const inline = collection("inline");
     useAppStore.getState().addLayer(layer({ geojson: inline }));
@@ -176,6 +203,42 @@ describe("restoreRemoteGeoJsonLayers", () => {
     // A map re-init re-runs restore over the same records: no second request.
     await restoreRemoteGeoJsonLayers();
     assert.equal(requests.length, 1);
+  });
+
+  it("keeps the features, and saves the link, when an edit made meanwhile is undone", async () => {
+    const store = useAppStore.getState();
+    const addLinked = (id: string, patch: Partial<GeoLibreLayer> = {}) => {
+      const source = { type: "geojson", data: `https://data.example/${id}.geojson` };
+      store.addLayer(layer({ id, source, ...patch }));
+    };
+    addLinked("plain");
+    addLinked("computed", {
+      virtualFields: [{ id: "v", name: "label", expression: '["get", "name"]' }],
+    });
+    addLinked("joined", {
+      joins: [{ id: "j", joinLayerId: "table", joinField: "name", targetField: "name" }],
+    });
+    store.addLayer(layer({ id: "table", geojson: collection("late", { pop: 1 }) }));
+    clearHistory();
+    const releases: (() => void)[] = [];
+    globalThis.fetch = (async () => {
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return new Response(JSON.stringify(collection("late")));
+    }) as typeof fetch;
+    const restoring = restoreRemoteGeoJsonLayers();
+    store.updateLayer("table", { geojson: collection("late", { pop: 2 }) });
+    for (const release of releases) release();
+    await restoring;
+
+    undo();
+    const { layers } = useAppStore.getState();
+    const saved = projectFromStore(useAppStore.getState()).layers;
+    const columns = { plain: {}, computed: { label: "late" }, joined: { pop: 1 } };
+    for (const [id, added] of Object.entries(columns)) {
+      const restored = layers.find((entry) => entry.id === id);
+      assert.deepEqual(restored?.geojson?.features[0].properties, { name: "late", ...added }, id);
+      assert.equal(saved.find((entry) => entry.id === id)?.geojson, undefined, id);
+    }
   });
 
   it("keeps a layer whose data cannot be fetched, and does not retry it", async () => {

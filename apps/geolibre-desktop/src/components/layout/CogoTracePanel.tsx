@@ -421,12 +421,15 @@ function CogoTraceTool({
   else if (mode === "traceTo") hint = t("cogo.hint.traceTo");
   else hint = t("cogo.hint.idle");
 
+  // Lengths are on the active body, so they change with it.
+  const ellipsoidId = useAppStore((s) => s.preferences.map.ellipsoidId);
   const length = useMemo(() => {
     let total = 0;
     for (let i = 0; i + 1 < vertices.length; i++)
       total += distanceMeters(vertices[i], vertices[i + 1]);
     return total;
-  }, [vertices]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vertices, ellipsoidId]);
   const lastLeg =
     vertices.length >= 2
       ? {

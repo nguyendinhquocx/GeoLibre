@@ -13,6 +13,7 @@ import {
 import { computeScaleRatio, mapBodyAspectRatio, type LayoutOptions } from "../../lib/print-layout";
 import { canGeoreferencePrint } from "../../lib/print-layout-export";
 import { resolveLayoutOptionTokensForPage } from "../../lib/print-layout-token-helpers";
+import { useIsMobileViewport } from "../../hooks/useIsMobileViewport";
 import { useMapCapabilities } from "../../hooks/useMapCapabilities";
 import {
   CONTROLS_MAX_WIDTH,
@@ -310,7 +311,12 @@ export function PrintLayoutDialog({
     t,
   });
 
-  const { dialogSize, controlsWidth } = state;
+  // The corner grip and the splitter exist from `md` up. Below it a size set
+  // with the grip does not apply: it can leave the dialog wider than the
+  // window, with no grip to bring it back. It applies again in a wide window.
+  const narrow = useIsMobileViewport();
+  const dialogSize = narrow ? null : state.dialogSize;
+  const { controlsWidth } = state;
   const editorProps = { layout, dispatch };
   return (
     <Dialog open={open} onOpenChange={actions.handleDialogOpenChange}>
@@ -354,9 +360,16 @@ export function PrintLayoutDialog({
           <DialogDescription>{t("printLayout.description")}</DialogDescription>
         </DialogHeader>
 
+        {/* Only a dialog with a size from the grip lets this grid shrink
+            (`min-h-0`): the settings scroll inside it and the preview takes
+            the height that is left. Otherwise the grid keeps its content's
+            height and the dialog's body scrolls when the window is too small.
+            A grid that shrinks there squeezes the settings to a strip in a
+            narrow window and draws the preview over the export buttons in a
+            low one. */}
         <div
-          className={`grid min-h-0 grid-cols-1 gap-6 md:gap-2 md:[grid-template-columns:var(--pl-cols)] ${
-            dialogSize ? "flex-1" : ""
+          className={`grid grid-cols-1 gap-6 md:gap-2 md:[grid-template-columns:var(--pl-cols)] ${
+            dialogSize ? "min-h-0 flex-1" : ""
           }`}
           style={
             {
@@ -506,6 +519,7 @@ export function PrintLayoutDialog({
           georeferenced={canGeoPdf}
           atlasEnabled={atlasEnabled}
           atlas={atlas}
+          booklet={layout.atlasBooklet !== "none"}
           actions={actions}
         />
       </DialogContent>

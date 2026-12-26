@@ -184,9 +184,27 @@ describe("first-view feature import graph", () => {
 
   for (const { implementation, host, component, wrapper } of [
     {
+      implementation: "layout/AlongTrackProfileWindow.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "AlongTrackProfileWindow",
+      wrapper: "LazyDialogMount",
+    },
+    {
       implementation: "layout/BasemapExtractPanel.tsx",
       host: "layout/DesktopShell.tsx",
       component: "BasemapExtractPanel",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/CogoTracePanel.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "CogoTracePanel",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "navigation/NavigationPanel.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "NavigationPanel",
       wrapper: "LazyDialogMount",
     },
     {
@@ -205,6 +223,18 @@ describe("first-view feature import graph", () => {
       implementation: "layout/EditOutboxDialog.tsx",
       host: "layout/EditOutboxStatus.tsx",
       component: "EditOutboxDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/LineOfSightPanel.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "LineOfSightPanel",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/NetcdfCubeWindow.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "NetcdfCubeWindow",
       wrapper: "LazyDialogMount",
     },
     {
@@ -232,6 +262,12 @@ describe("first-view feature import graph", () => {
       wrapper: "LazyDialogMount",
     },
     {
+      implementation: "layout/StreamingLayers.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "StreamingLayers",
+      wrapper: "LazyDialogMount",
+    },
+    {
       implementation: "panels/AttributeTable.tsx",
       host: "layout/BottomPanels.tsx",
       component: "AttributeTable",
@@ -241,6 +277,18 @@ describe("first-view feature import graph", () => {
       implementation: "panels/BasemapPickerDialog.tsx",
       host: "panels/LayerPanel.tsx",
       component: "BasemapPickerDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "panels/PasteStyleDialog.tsx",
+      host: "panels/LayerPanel.tsx",
+      component: "PasteStyleDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "panels/PasteStyleDialog.tsx",
+      host: "panels/style-panel/VectorStylePanel.tsx",
+      component: "PasteStyleDialog",
       wrapper: "LazyDialogMount",
     },
     {
@@ -262,7 +310,7 @@ describe("first-view feature import graph", () => {
       wrapper: "MountWhenOpened",
     },
   ]) {
-    it(`loads ${implementation} only when it opens`, () => {
+    it(`loads ${implementation} only when ${host} opens it`, () => {
       const file = path.join(root, "apps/geolibre-desktop/src/components", implementation);
       assert.ok(existsSync(file));
       assert.equal(firstViewGraph().includes(file), false);
@@ -302,7 +350,15 @@ describe("first-view feature import graph", () => {
     assert.ok(graph.has(path.join(root, "packages/map/src/map-controller.ts")));
   });
 
-  for (const library of ["h3-js", "geotiff", "maplibre-gl-time-slider", "@cesium/engine"]) {
+  for (const library of [
+    "h3-js",
+    "geotiff",
+    "maplibre-gl-time-slider",
+    "@cesium/engine",
+    "@strands-agents/sdk",
+    "fast-xml-parser",
+    "zod",
+  ]) {
     it(`keeps ${library} out of the first-view static import graph`, () => {
       const importers = firstViewGraph().filter((file) => packageImports(file).includes(library));
       assert.deepEqual(
@@ -317,6 +373,19 @@ describe("first-view feature import graph", () => {
     assert.ok(existsSync(catalog));
     assert.equal(firstViewGraph().includes(catalog), false);
   });
+
+  for (const file of [
+    "apps/geolibre-desktop/src/lib/edit-sync/register-backends.ts",
+    "apps/geolibre-desktop/src/lib/scripting/set-control-visible.ts",
+    "apps/geolibre-desktop/src/lib/lightweight-html-project.ts",
+    "apps/geolibre-desktop/src/lib/streaming-runtime.ts",
+  ]) {
+    it(`keeps ${file} out of the first-view static import graph`, () => {
+      const module = path.join(root, file);
+      assert.ok(existsSync(module));
+      assert.equal(firstViewGraph().includes(module), false);
+    });
+  }
 
   it("keeps the QGIS and ArcGIS project importers out of the first-view static import graph", () => {
     const graph = firstViewGraph();
