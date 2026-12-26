@@ -15,9 +15,9 @@
  * The pixel math is pure and covered by `tests/sentinel2-explorer.test.ts`.
  */
 import { addProtocol, type RequestParameters } from "maplibre-gl";
-import { fromUrl, type GeoTIFF, type GeoTIFFImage } from "geotiff";
+import type { GeoTIFF, GeoTIFFImage } from "geotiff";
 import proj4 from "proj4";
-import { S2_SCENE_HOSTS, bandRescale } from "./sentinel2-explorer-data";
+import { S2_SCENE_HOSTS, bandRescale } from "./sentinel2-scene";
 
 /** The URL scheme of composite tiles. */
 export const S2_COMPOSITE_PROTOCOL = "s2composite";
@@ -235,6 +235,8 @@ function openBand(url: string): Promise<BandDataset> {
   let cached = bandCache.get(url);
   if (!cached) {
     cached = (async () => {
+      // The protocol is registered at startup, so geotiff.js waits for the first band.
+      const { fromUrl } = await import("geotiff");
       const tiff = await fromUrl(url);
       const count = await tiff.getImageCount();
       const images: GeoTIFFImage[] = [];

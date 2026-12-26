@@ -7664,6 +7664,7 @@
     "setupOpenSettings": "Open Settings → AI providers",
     "thinking": "Working…",
     "toolError": "failed",
+    "ollamaContextWarning": "This request (~{{estimated, number}} tokens including the system prompt and tool definitions) may exceed the {{contextLength, number}}-token context window that Ollama has loaded for {{model}}. Ollama truncates older conversation history first, and if the system prompt and tool definitions still do not fit, it can truncate them too so tool calls fail. Set OLLAMA_CONTEXT_LENGTH={{recommended}} on your Ollama server and restart Ollama.",
     "provider": "LLM provider",
     "profile": "AI profile",
     "deploymentProxy": "Deployment proxy",
@@ -10280,7 +10281,7 @@
           "params": {
             "expression": {
               "label": "Expression",
-              "description": "A NumPy expression over A, B, C (and A1, A2, …). Functions: where, log, exp, sqrt, abs, clip, minimum, maximum, sin, cos, tan."
+              "description": "A NumPy expression over A, B, C (and A1, A2, …). Functions: where, log, log10, exp, sqrt, abs, clip, minimum, maximum, floor, ceil, round, sin, cos, tan, arctan."
             },
             "b_path": {
               "label": "Raster B (optional)",
@@ -12215,6 +12216,21 @@
       "typeBoundingBox": "Bounding boxes",
       "typeConvexHull": "Convex hulls",
       "typeBuffer": "Buffers",
+      "typeArrow": "Arrows by value",
+      "arrowField": "Value field",
+      "arrowFieldEmpty": "Select field…",
+      "arrowMaxValue": "Longest at value",
+      "arrowMaxValueHint": "The value, positive or negative, that gets the longest arrow. Smaller values get shorter arrows in proportion, larger ones the longest arrow too.",
+      "arrowMaxLength": "Longest (px)",
+      "arrowWidth": "Arrow width (px)",
+      "arrowDirection": "Direction",
+      "arrowDirectionSides": "Right if positive, left if negative",
+      "arrowDirectionVertical": "Up if positive, down if negative",
+      "arrowDirectionBearing": "From a bearing field",
+      "arrowBearingField": "Bearing field (degrees from north)",
+      "arrowBearingFrom": "Bearings say where it comes from, as for wind",
+      "arrowPositiveColor": "Positive color",
+      "arrowNegativeColor": "Negative color",
       "bufferDistance": "Buffer distance (m)",
       "bufferField": "Distance field",
       "bufferFieldHint": "Each feature is buffered by its own value in meters; features with no value use the distance above, and a value of 0 draws nothing.",
@@ -13301,6 +13317,7 @@
     "nativeProjectPathFailed": "Could not open the project file passed to GeoLibre.",
     "kmlSuperOverlayReadFailed": "Could not read the KML Super-Overlay \"{{name}}\" again, so its tiles are blank.",
     "dialogLoadFailed": "This dialog could not be loaded. If GeoLibre was just updated, save your project, then reload the page.",
+    "importLoadFailed": "The code for this import could not be loaded. If GeoLibre was just updated, save your project, then reload the page.",
     "projectControlFailed": "Could not apply the project's \"{{control}}\" setting.",
     "pluginSnapshotFailed": "Some plugin settings may not carry over to the new renderer.",
     "lidarRestoreFailed": "Could not restore the project's saved point clouds.",

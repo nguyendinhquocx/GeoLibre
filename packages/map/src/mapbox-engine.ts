@@ -27,7 +27,6 @@ import {
   DEFAULT_BUILT_IN_CONTROL_VISIBILITY,
   STORY_OPACITY_PAINT_PROPERTIES,
   type MapEngine,
-  type MapEngineCapabilities,
   type MapRenderSurface,
   type FitBoundsOptions,
   type FlyToCamera,
@@ -43,11 +42,7 @@ import {
   DEFAULT_MAPBOX_TEXT_FONT,
   type MapboxLayerPlan,
 } from "./gl-style-compiler";
-import {
-  isInternalMapboxLayer,
-  isMapboxPluginLayer,
-  MAPBOX_SUPPORTED_LAYER_KINDS,
-} from "./mapbox-layers";
+import { isInternalMapboxLayer, isMapboxPluginLayer } from "./mapbox-layers";
 import {
   BASEMAP_LABEL_KEY,
   clearLayerLabels,
@@ -59,6 +54,7 @@ import { unregisterAllGeoJsonVtSourcesForOwner } from "./geojson-vt-protocol";
 import { ensureGeneratedImageHandler } from "./generated-images";
 import { installSelectionDragGuard } from "./selection-drag-guard";
 import { hasZoomDependentClusterFilter } from "./cluster-input";
+import { BufferResync } from "./derived-geometry";
 import { resolveTextFontFromStyleLayers } from "./text-font";
 import {
   EDGE_LENGTH_LAYER_ID,
@@ -87,36 +83,11 @@ import {
   terrainSourceDisplayName,
   type CogDemSourceRegistration,
 } from "./cog-dem-source";
+import { MAPBOX_CAPABILITIES } from "./engine-capabilities";
 import { registerMapboxCogDem, type RegisteredMapboxCogDem } from "./mapbox-cog-terrain";
+import { removeUnusedValueArrowImages } from "./value-arrows";
 
-export const MAPBOX_CAPABILITIES: MapEngineCapabilities = Object.freeze({
-  styleSpec: true,
-  nativeMapInstance: false,
-  customLayers: false,
-  // `@deck.gl/mapbox` targets mapbox-gl natively: the shared interleaved
-  // overlay binds to the Mapbox map through `getMapboxMap`, which is how 3D
-  // Tiles, LiDAR, Deck.gl Layers and DuckDB query results draw here.
-  deckOverlay: true,
-  terrain: true,
-  picking: true,
-  onMapDrawing: true,
-  domControls: true,
-  screenOverlays: true,
-  flatProjection: true,
-  // Custom COG DEMs are served to mapbox-gl's `raster-dem` source as Terrarium
-  // PNG tiles via the async `transformRequest` hook in `mapbox-cog-terrain.ts`.
-  terrainSource: true,
-  ionTerrain: false,
-  nativeZarr: false,
-  nativeDataSources: false,
-  // The engine is published after the initial style loads.
-  deferredEngineReady: true,
-  measureTool: true,
-  edgeLengthLabels: true,
-  featureCompare: true,
-  controlLayerPanels: true,
-  supportedLayerKinds: MAPBOX_SUPPORTED_LAYER_KINDS,
-});
+export { MAPBOX_CAPABILITIES };
 
 const BLANK_BACKGROUND_LAYER_ID = "geolibre-blank-background";
 
@@ -216,6 +187,7 @@ export class MapboxEngine implements MapEngine {
   private plans = new Map<string, MapboxLayerPlan>();
   private previous = new Map<string, GeoLibreLayer>();
   private errors = new Map<string, string>();
+  private readonly bufferResync = new BufferResync(() => this.syncLayers(this.layers));
   /** The nullable paint GeoLibre wrote on plugin native layers (see OwnedPaintResets). */
   private readonly ownedPaintResets = new OwnedPaintResets();
   private basemap: mapboxgl.LayerSpecification[] = [];
@@ -839,6 +811,7 @@ export class MapboxEngine implements MapEngine {
     this.syncPending = true;
     if (!map?.isStyleLoaded()) return;
     this.syncPending = false;
+    void this.bufferResync.afterSync(layers);
     const ids = new Set(layers.map((layer) => layer.id));
     for (const id of this.plans.keys()) if (!ids.has(id)) this.removeLayer(id);
     // A control-rendered row that leaves the store mid-story gets its paint
@@ -975,6 +948,7 @@ export class MapboxEngine implements MapEngine {
         }
       }
     }
+    removeUnusedValueArrowImages(map, layers);
     this.publishLayerDisplayNames(layers);
     this.layerControlHost.refresh();
     this.layerControlHost.syncState();
@@ -1855,10 +1829,10 @@ export class MapboxEngine implements MapEngine {
     return this.surface;
   }
   getRenderStatus(): { pending: string[]; errors: string[] } {
-    return {
-      pending: !this.map?.loaded() || !this.map.areTilesLoaded() ? ["Mapbox map loading"] : [],
-      errors: [...this.errors.values()],
-    };
+    const pending: string[] = [];
+    if (!this.map?.loaded() || !this.map.areTilesLoaded()) pending.push("Mapbox map loading");
+    if (this.bufferResync.pending) pending.push("Buffer geometry");
+    return { pending, errors: [...this.errors.values()] };
   }
   captureImage(): Promise<Blob> {
     return captureEngineImage(this);

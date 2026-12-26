@@ -15,6 +15,7 @@ import {
 import type { FeatureCollection } from "geojson";
 import * as maplibregl from "maplibre-gl";
 import {
+  generatorArrowLayerId,
   generatorCircleLayerId,
   generatorFillLayerId,
   generatorLineLayerId,
@@ -30,6 +31,7 @@ import {
   styleValuesEqual,
   syncLayer,
 } from "./layer-sync";
+import { BufferResync } from "./derived-geometry";
 import { MIN_LAYER_ZOOM } from "./layer-sync-common";
 import { isExternalNativeLayer } from "./layer-sync-external";
 import { isVectorControlLayer } from "./layer-sync-external-paint";
@@ -53,6 +55,7 @@ import {
 } from "./geoarrow-deck-layer";
 import { STORY_OPACITY_PAINT_PROPERTIES } from "./map-engine";
 import { MapControllerStyle } from "./map-controller-style";
+import { removeUnusedValueArrowImages } from "./value-arrows";
 
 const OPACITY_PAINT_PROPERTIES = STORY_OPACITY_PAINT_PROPERTIES;
 
@@ -199,6 +202,11 @@ export class MapControllerLayers extends MapControllerStyle {
   private basemapOcclusionZoomRanges: BasemapOcclusionZoomRange[] = [];
 
   private pendingNativeFilterHandler: (() => void) | null = null;
+
+  protected readonly bufferResync = new BufferResync(() => {
+    this.resetLayerSyncCache();
+    this.syncLayers(this.syncedLayers);
+  });
 
   private geoArrowDeckPublished = true;
 
@@ -629,6 +637,7 @@ export class MapControllerLayers extends MapControllerStyle {
       generatorFillLayerId(layer.id),
       generatorLineLayerId(layer.id),
       generatorCircleLayerId(layer.id),
+      generatorArrowLayerId(layer.id),
     ]) {
       if (!seen.has(id) && this.map?.getLayer(id)) ids.push(id);
     }
@@ -986,6 +995,7 @@ export class MapControllerLayers extends MapControllerStyle {
       this.blendSignature = blendSignature;
       map.triggerRepaint();
     }
+    removeUnusedValueArrowImages(map, layers);
     const styleLayers = map.getStyle().layers ?? [];
     this.applyBasemapVisibility(styleLayers);
     this.applyBasemapOpacity(styleLayers);
@@ -994,6 +1004,7 @@ export class MapControllerLayers extends MapControllerStyle {
     this.syncLayerControlState();
     this.syncClusterZoomListener(layers);
     this.syncPendingNativeFilterListener(layers);
+    void this.bufferResync.afterSync(layers);
   }
 
   /**

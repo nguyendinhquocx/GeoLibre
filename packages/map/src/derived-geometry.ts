@@ -2,51 +2,132 @@ import bboxPolygon from "@turf/bbox-polygon";
 import bbox from "@turf/bbox";
 import centroid from "@turf/centroid";
 import convex from "@turf/convex";
-import { featureCollection, polygon as turfPolygon } from "@turf/helpers";
-import intersect from "@turf/intersect";
 import mask from "@turf/mask";
+import type { Feature, FeatureCollection, Geometry, MultiPolygon, Polygon } from "geojson";
 import type {
-  Feature,
-  FeatureCollection,
-  Geometry,
-  MultiPolygon,
-  Polygon,
-  Position,
-} from "geojson";
-import type { Ellipsoid, GeometryGeneratorType, LayerStyle } from "@geolibre/core";
+  GeoLibreLayer,
+  GeometryGeneratorType,
+  LayerStyle,
+  ValueArrowSettings,
+} from "@geolibre/core";
 import {
-  contiguousCenterLongitude,
+  VALUE_ARROW_MAX_VALUE,
   getActiveEllipsoid,
   horizontalBbox,
-  splitPolygonalAtAntimeridian,
+  popupNumericValue,
   styleValue,
+  valueArrowSettings,
 } from "@geolibre/core";
-import { bufferGeometryEllipsoidalRaw } from "./ellipsoidal-buffer";
 
-function turfIntersectPolygons(
-  subject: Position[][],
-  clipBox: Position[][],
-): Polygon | MultiPolygon | null | undefined {
-  return intersect(featureCollection([turfPolygon(subject), turfPolygon(clipBox)]))?.geometry;
+let bufferGeometry: typeof import("./ellipsoidal-buffer").bufferGeometryEllipsoidal | undefined;
+let bufferLoad: Promise<void> | undefined;
+
+/**
+ * Load the code behind the `"buffer"` geometry generator. It holds JSTS, which
+ * is large and which no other generator needs, so it is fetched for the first
+ * layer that draws buffers. {@link buildGeneratedGeometry} derives no buffer
+ * before this resolves. A failed load can be tried again.
+ */
+export function loadGeometryBuffer(): Promise<void> {
+  return (bufferLoad ??= import("./ellipsoidal-buffer").then(
+    (module) => {
+      bufferGeometry = module.bufferGeometryEllipsoidal;
+    },
+    (error: unknown) => {
+      bufferLoad = undefined;
+      throw error;
+    },
+  ));
+}
+
+/** Whether these settings can give any buffer: a distance, or a field that supplies it. */
+function drawsBuffers(distance: number, property: string): boolean {
+  return (Number.isFinite(distance) && distance !== 0) || property.trim() !== "";
+}
+
+/** Whether any feature gets a buffer from `style`, which draws them. */
+function hasFeatureToBuffer(style: LayerStyle, collection: FeatureCollection): boolean {
+  const flat = styleValue(style, "geometryGeneratorBufferDistance");
+  const distance = Number.isFinite(flat) ? flat : 0;
+  const property = styleValue(style, "geometryGeneratorBufferProperty").trim();
+  return collection.features.some(
+    (feature) =>
+      feature.geometry &&
+      (property ? featureBufferDistance(feature, property, distance) : distance) !== 0,
+  );
 }
 
 /**
- * Buffer `geometry` by `distanceMeters` on `ellipsoid` (defaulting to the
- * active celestial body), splitting rings that cross ±180° into RFC 7946 parts
- * while leaving non-crossing outputs unchanged. Shared by derived geometry
- * symbology and plugins.
+ * Whether `style` draws buffers and {@link loadGeometryBuffer} has not resolved
+ * yet. With the layer's `collection`, only when it has features to buffer.
  */
-export function bufferGeometryEllipsoidal(
-  geometry: Geometry,
-  distanceMeters: number,
-  options?: { steps?: number; ellipsoid?: Ellipsoid },
-): Polygon | MultiPolygon | null {
-  const raw = bufferGeometryEllipsoidalRaw(geometry, distanceMeters, options);
-  if (!raw) return null;
-  const referenceLon = contiguousCenterLongitude(geometry) ?? 0;
-  const split = splitPolygonalAtAntimeridian(raw, referenceLon, turfIntersectPolygons);
-  if (split.type === "MultiPolygon" && split.coordinates.length === 0) return null;
-  return split;
+export function awaitsGeometryBuffer(style: LayerStyle, collection?: FeatureCollection): boolean {
+  return (
+    !bufferGeometry &&
+    styleValue(style, "geometryGenerator") === "buffer" &&
+    drawsBuffers(
+      styleValue(style, "geometryGeneratorBufferDistance"),
+      styleValue(style, "geometryGeneratorBufferProperty"),
+    ) &&
+    (!collection ||
+      (collection.features.length <= MAX_DERIVED_FEATURES && hasFeatureToBuffer(style, collection)))
+  );
+}
+
+/** Gives a layer sync its buffers once their code is loaded. */
+export class BufferResync {
+  private loading: Promise<void> | undefined;
+  private wanted = false;
+  private warned = false;
+
+  /**
+   * @param resync - Syncs the layers again, with the buffers.
+   * @param load - Loads the code. Tests pass one that fails.
+   */
+  constructor(
+    private readonly resync: () => void,
+    private readonly load = loadGeometryBuffer,
+  ) {}
+
+  /** Whether buffers are still to be drawn: a map capture waits for them. */
+  get pending(): boolean {
+    return this.wanted && this.loading !== undefined;
+  }
+
+  /** Called with the layers just synced. Loads the code if one of them waits for it. */
+  afterSync(layers: readonly GeoLibreLayer[]): Promise<void> {
+    // A vector layer waits without `geojson` too: its features can be elsewhere. The feature
+    // limit is left to the derivation, which can be given fewer after a filter.
+    this.wanted = layers.some(
+      (layer) =>
+        (layer.geojson || layer.type === "geojson") &&
+        awaitsGeometryBuffer(layer.style) &&
+        (!layer.geojson || hasFeatureToBuffer(layer.style, layer.geojson)),
+    );
+    if (this.wanted) this.loading ??= this.loadAndResync();
+    return this.loading ?? Promise.resolve();
+  }
+
+  private async loadAndResync(): Promise<void> {
+    try {
+      await this.load();
+    } catch (error) {
+      this.loading = undefined;
+      // The next sync tries again, and syncs are frequent: say it once.
+      if (!this.warned) {
+        this.warned = true;
+        console.warn("[GeoLibre] The buffer geometry generator failed to load", error);
+      }
+      return;
+    }
+    try {
+      this.resync();
+    } catch (error) {
+      console.error("[GeoLibre] The layers could not be synced with their buffers", error);
+    } finally {
+      this.loading = undefined;
+    }
+  }
 }
 
 /**
@@ -183,15 +264,94 @@ export function mapboxRenderableMask(
 }
 
 /**
+ * The geometry generator's derived collection for a layer style, or null when
+ * the style generates nothing.
+ *
+ * @param collection - The layer's feature collection.
+ * @param style - The layer style.
+ * @returns The derived collection (possibly empty), or null.
+ */
+export function generatedGeometryForStyle(
+  collection: FeatureCollection,
+  style: LayerStyle,
+): FeatureCollection | null {
+  const type = styleValue(style, "geometryGenerator");
+  if (type === "arrow") {
+    const settings = valueArrowSettings(style);
+    return settings && buildValueArrowPoints(collection, settings);
+  }
+  return buildGeneratedGeometry(
+    collection,
+    type,
+    styleValue(style, "geometryGeneratorBufferDistance"),
+    styleValue(style, "geometryGeneratorBufferProperty"),
+  );
+}
+
+/** Past the largest scale, so that a value cut to this still counts as past it. */
+const LARGEST_ARROW_VALUE = 2 * VALUE_ARROW_MAX_VALUE;
+
+/** The value and bearing an arrow point carries, read as numbers. */
+export const VALUE_ARROW_VALUE_PROPERTY = "geolibre:arrow-value";
+export const VALUE_ARROW_BEARING_PROPERTY = "geolibre:arrow-bearing";
+
+/**
+ * Build the points the `"arrow"` generator's arrows start from: each feature's
+ * centroid, with only its value and bearing, as numbers that fit in a vector
+ * tile. A feature is left out when its value is zero, missing or not a number,
+ * or its bearing is missing or not a number.
+ *
+ * @param collection - The layer's feature collection.
+ * @param settings - The layer's arrow settings.
+ * @returns The points (possibly none).
+ */
+export function buildValueArrowPoints(
+  collection: FeatureCollection,
+  settings: ValueArrowSettings,
+): FeatureCollection {
+  if (collection.features.length > MAX_DERIVED_FEATURES) return EMPTY;
+  const { property, bearingProperty } = settings;
+  return cachedGeneratedGeometry(
+    collection,
+    `arrow:${JSON.stringify([property, bearingProperty])}`,
+    () => {
+      const features: Feature[] = [];
+      for (const feature of collection.features) {
+        const value = popupNumericValue(feature.properties?.[property]);
+        const bearing =
+          bearingProperty === null ? 0 : popupNumericValue(feature.properties?.[bearingProperty]);
+        if (!value || bearing === null || !feature.geometry) continue;
+        const point = deriveFeature(feature, "centroid", 0);
+        if (!point) continue;
+        features.push({
+          type: "Feature",
+          properties: {
+            [VALUE_ARROW_VALUE_PROPERTY]: Math.max(
+              -LARGEST_ARROW_VALUE,
+              Math.min(LARGEST_ARROW_VALUE, value),
+            ),
+            [VALUE_ARROW_BEARING_PROPERTY]: bearing % 360,
+          },
+          geometry: point.geometry,
+        });
+      }
+      return { type: "FeatureCollection", features };
+    },
+  );
+}
+
+/**
  * Build the geometry generator's derived collection: one derived feature per
  * source feature, preserving the source properties (so popups and filters
- * keep working against the derived symbols).
+ * keep working against the derived symbols). Arrows come from
+ * {@link buildValueArrowPoints} instead.
  *
  * - `"centroid"`: a point per feature (any geometry kind).
  * - `"bounding-box"`: the feature's axis-aligned bbox polygon.
  * - `"convex-hull"`: the feature's convex hull (needs ≥3 distinct vertices).
  * - `"buffer"`: a polygon buffer of `bufferDistance` meters, or of each
- *   feature's own `bufferProperty` value when that field is set.
+ *   feature's own `bufferProperty` value when that field is set. Empty until
+ *   {@link loadGeometryBuffer} has resolved.
  *
  * Features whose derived geometry cannot be computed (e.g. the hull of a
  * single point, a negative buffer that consumes the polygon) are skipped
@@ -208,7 +368,7 @@ export function mapboxRenderableMask(
  */
 export function buildGeneratedGeometry(
   collection: FeatureCollection,
-  type: GeometryGeneratorType,
+  type: Exclude<GeometryGeneratorType, "arrow">,
   bufferDistance: number,
   bufferProperty = "",
 ): FeatureCollection | null {
@@ -218,12 +378,25 @@ export function buildGeneratedGeometry(
   const property = type === "buffer" ? bufferProperty.trim() : "";
   // A zero flat distance buffers nothing — unless a field supplies the real
   // distances, in which case it is only the fallback for unreadable values.
-  if (type === "buffer" && distance === 0 && !property) return EMPTY;
+  if (type === "buffer" && !drawsBuffers(distance, property)) return EMPTY;
+  // Not cached, so the sync after the load derives it.
+  if (type === "buffer" && !bufferGeometry) return EMPTY;
   // The active ellipsoid is part of the buffer's identity: switching bodies
   // changes the ground distance those metres cover, so it must not hit a cache
   // entry computed for the previous body.
   const key =
     type === "buffer" ? `buffer:${distance}:${property}:${getActiveEllipsoid().id}` : type;
+  return cachedGeneratedGeometry(collection, key, () =>
+    computeGeneratedGeometry(collection, type, distance, property),
+  );
+}
+
+/** Memoize one derived collection per source collection and `key`. */
+function cachedGeneratedGeometry(
+  collection: FeatureCollection,
+  key: string,
+  compute: () => FeatureCollection,
+): FeatureCollection {
   let byKey = generatorCache.get(collection);
   if (!byKey) {
     byKey = new Map();
@@ -231,7 +404,7 @@ export function buildGeneratedGeometry(
   }
   const cached = byKey.get(key);
   if (cached) return cached;
-  const result = computeGeneratedGeometry(collection, type, distance, property);
+  const result = compute();
   // The buffer key space is user-typed and unbounded, so cap the
   // per-collection cache (oldest evicted first) — unlike the sibling caches
   // whose key cardinality is naturally small.
@@ -245,7 +418,7 @@ export function buildGeneratedGeometry(
 
 function computeGeneratedGeometry(
   collection: FeatureCollection,
-  type: Exclude<GeometryGeneratorType, "none">,
+  type: Exclude<GeometryGeneratorType, "none" | "arrow">,
   bufferDistance: number,
   bufferProperty: string,
 ): FeatureCollection {
@@ -289,7 +462,7 @@ function featureBufferDistance(feature: Feature, property: string, fallback: num
 
 function deriveFeature(
   feature: Feature,
-  type: Exclude<GeometryGeneratorType, "none">,
+  type: Exclude<GeometryGeneratorType, "none" | "arrow">,
   bufferDistance: number,
 ): Feature | null {
   try {
@@ -311,8 +484,8 @@ function deriveFeature(
         // In data-defined mode the collection-wide zero guard no longer
         // applies, and a zero buffer would draw the untouched feature as if it
         // were its own buffer.
-        if (bufferDistance === 0 || !feature.geometry) return null;
-        const geometry = bufferGeometryEllipsoidal(feature.geometry, bufferDistance);
+        if (bufferDistance === 0 || !feature.geometry || !bufferGeometry) return null;
+        const geometry = bufferGeometry(feature.geometry, bufferDistance);
         return geometry
           ? { type: "Feature", properties: feature.properties ?? {}, geometry }
           : null;

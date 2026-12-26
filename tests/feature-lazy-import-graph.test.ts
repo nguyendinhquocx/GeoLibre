@@ -3,9 +3,22 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { CODE_SPLITTING_GROUPS, holdsEarthEngineSdk } from "../apps/geolibre-desktop/vite-chunking";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file: string) => readFileSync(path.join(root, file), "utf8");
+
+/** The source file behind a workspace import such as `@geolibre/plugins/zarr`. */
+function workspaceModule(specifier: string): string | undefined {
+  const match = /^@geolibre\/([^/]+)(\/.+)?$/.exec(specifier);
+  const manifest = match && path.join(root, "packages", match[1], "package.json");
+  if (!manifest || !existsSync(manifest)) return undefined;
+  const { exports } = JSON.parse(readFileSync(manifest, "utf8")) as {
+    exports?: Record<string, unknown>;
+  };
+  const target = exports?.[`.${match[2] ?? ""}`];
+  return typeof target === "string" ? path.join(path.dirname(manifest), target) : undefined;
+}
 
 const moduleCandidates = (importer: string, specifier: string) => {
   const base = path.resolve(path.dirname(importer), specifier);
@@ -59,6 +72,37 @@ function staticImportGraph(entry: string): string[] {
   const files = new Set([path.join(root, entry)]);
   for (const file of files) {
     for (const dependency of staticRelativeImports(file)) files.add(dependency);
+  }
+  return [...files];
+}
+
+/** The runtime imports of `file` that name a package. */
+function packageImports(file: string): string[] {
+  const source = readFileSync(file, "utf8");
+  return [
+    ...[
+      ...source.matchAll(
+        /(?:^|\n)\s*(?:import|export)\s+([^;]*?)\s+from\s+["']([^"'.][^"']*)["']/g,
+      ),
+    ]
+      .filter((match) => !isTypeOnlyClause(match[1]))
+      .map((match) => match[2]),
+    ...[...source.matchAll(/^\s*import\s+["']([^"'.][^"']*)["']/gm)].map((match) => match[1]),
+  ];
+}
+
+/**
+ * Like {@link staticImportGraph}, through the workspace packages too, roots
+ * included: a value import of `@geolibre/plugins` reaches every plugin.
+ */
+function firstViewGraph(): string[] {
+  const files = new Set([path.join(root, "apps/geolibre-desktop/src/App.tsx")]);
+  for (const file of files) {
+    for (const dependency of staticRelativeImports(file)) files.add(dependency);
+    for (const specifier of packageImports(file)) {
+      const source = workspaceModule(specifier);
+      if (source) files.add(source);
+    }
   }
   return [...files];
 }
@@ -138,10 +182,167 @@ describe("first-view feature import graph", () => {
     }
   });
 
+  for (const { implementation, host, component, wrapper } of [
+    {
+      implementation: "layout/BasemapExtractPanel.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "BasemapExtractPanel",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/CollaborateDialog.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "CollaborateDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/DiagnosticsDialog.tsx",
+      host: "layout/desktop-shell/DesktopShellDialogs.tsx",
+      component: "DiagnosticsDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/EditOutboxDialog.tsx",
+      host: "layout/EditOutboxStatus.tsx",
+      component: "EditOutboxDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/OfflineDataPackagePanel.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "OfflineDataPackagePanel",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/ProjectHistoryDialog.tsx",
+      host: "layout/desktop-shell/DesktopShellDialogs.tsx",
+      component: "ProjectHistoryDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/RasterSubsetPanel.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "RasterSubsetPanel",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/StatusReadoutEditor.tsx",
+      host: "layout/StatusBar.tsx",
+      component: "StatusReadoutEditor",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "panels/AttributeTable.tsx",
+      host: "layout/BottomPanels.tsx",
+      component: "AttributeTable",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "panels/BasemapPickerDialog.tsx",
+      host: "panels/LayerPanel.tsx",
+      component: "BasemapPickerDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "panels/RasterAttributeTable.tsx",
+      host: "layout/BottomPanels.tsx",
+      component: "RasterAttributeTable",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "panels/layer-panel/WarehousePushdownDialog.tsx",
+      host: "panels/LayerPanel.tsx",
+      component: "WarehousePushdownDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "storymap/StoryMapPresenter.tsx",
+      host: "layout/desktop-shell/DesktopShellDialogs.tsx",
+      component: "StoryMapPresenter",
+      wrapper: "MountWhenOpened",
+    },
+  ]) {
+    it(`loads ${implementation} only when it opens`, () => {
+      const file = path.join(root, "apps/geolibre-desktop/src/components", implementation);
+      assert.ok(existsSync(file));
+      assert.equal(firstViewGraph().includes(file), false);
+      const hostSource = read(`apps/geolibre-desktop/src/components/${host}`);
+      assert.match(
+        hostSource,
+        new RegExp(
+          `<${wrapper}\\b(?:(?!<\\/?${wrapper}\\b)[\\s\\S])*?<${component}\\b(?:(?!<\\/?${wrapper}\\b)[\\s\\S])*?<\\/${wrapper}>`,
+        ),
+        `${host} must wrap <${component}> in <${wrapper}> so its chunk stays off first view`,
+      );
+    });
+  }
+
   it("loads raster conversion only from a raster conversion callback", () => {
     const handlers = read("apps/geolibre-desktop/src/hooks/desktop-shell/useRasterFileHandlers.ts");
     assert.doesNotMatch(handlers, /from ["']@geolibre\/processing["']/);
     assert.match(handlers, /await import\(["']@geolibre\/processing["']\)/);
+  });
+
+  it("keeps the Mapbox, ArcGIS and Cesium engines out of the first-view static import graph", () => {
+    const graph = new Set(firstViewGraph());
+    const engines = [
+      "mapbox-engine",
+      "arcgis-engine",
+      "arcgis-engine-base",
+      "cesium-engine",
+      "cesium-layer-sync",
+      "cesium-control-host",
+      "cesium-deck-viz",
+    ].map((engine) => `packages/map/src/${engine}.ts`);
+    for (const engine of engines) assert.ok(existsSync(path.join(root, engine)), engine);
+    assert.deepEqual(
+      engines.filter((engine) => graph.has(path.join(root, engine))),
+      [],
+    );
+    assert.ok(graph.has(path.join(root, "packages/map/src/map-controller.ts")));
+  });
+
+  for (const library of ["h3-js", "geotiff", "maplibre-gl-time-slider", "@cesium/engine"]) {
+    it(`keeps ${library} out of the first-view static import graph`, () => {
+      const importers = firstViewGraph().filter((file) => packageImports(file).includes(library));
+      assert.deepEqual(
+        importers.map((file) => path.relative(root, file)),
+        [],
+      );
+    });
+  }
+
+  it("keeps the processing tool catalog out of the first-view static import graph", () => {
+    const catalog = path.join(root, "apps/geolibre-desktop/src/lib/whitebox-menu-catalog.ts");
+    assert.ok(existsSync(catalog));
+    assert.equal(firstViewGraph().includes(catalog), false);
+  });
+
+  it("keeps the QGIS and ArcGIS project importers out of the first-view static import graph", () => {
+    const graph = firstViewGraph();
+    for (const name of [
+      "qgis-project-import",
+      "arcgis-project-import",
+      "arcgis-workspace-repair",
+    ]) {
+      const importer = path.join(root, `apps/geolibre-desktop/src/lib/${name}.ts`);
+      assert.ok(existsSync(importer));
+      assert.equal(graph.includes(importer), false, name);
+    }
+  });
+
+  it("keeps the vector control out of the chunk with its error helpers", () => {
+    const chunkName = (file: string) => {
+      const name = CODE_SPLITTING_GROUPS.map((group) => group.name).find(
+        (value) => typeof value === "function",
+      );
+      assert.ok(name);
+      return name(`/repo/node_modules/maplibre-gl-vector/dist/${file}`);
+    };
+    // The first view imports the helpers, so they can't share a named chunk.
+    assert.equal(chunkName("errors.mjs"), null);
+    assert.equal(chunkName("errors-CcNBuU6B.js"), null);
+    assert.equal(chunkName("index.mjs"), "maplibre-gl-vector");
   });
 
   it("keeps the processing tool library out of the default shell graph", () => {
@@ -191,7 +392,7 @@ describe("first-view feature import graph", () => {
     }
     assert.match(
       host,
-      /<MountWhenOpened open=\{dialogs\.printLayoutOpen\}>[\s\S]*?key=\{`print-layout-\$\{projectGeneration\}`\}[\s\S]*?<\/MountWhenOpened>/,
+      /<LazyDialogMount open=\{dialogs\.printLayoutOpen\}>[\s\S]*?key=\{`print-layout-\$\{projectGeneration\}`\}[\s\S]*?<\/LazyDialogMount>/,
     );
   });
 
@@ -216,5 +417,64 @@ describe("first-view feature import graph", () => {
         );
       }
     }
+  });
+
+  it("keeps the Sentinel-2 Parquet reader out of the composite protocol", () => {
+    // usePlugins registers the protocol at startup, so whatever the composite
+    // module imports is in the first view. The reader belongs to the explorer.
+    assert.equal(
+      findStaticImportPath(
+        "packages/plugins/src/plugins/sentinel2-composite.ts",
+        "packages/plugins/src/plugins/sentinel2-explorer-data.ts",
+      ),
+      null,
+    );
+  });
+
+  it("keeps the buffer code out of the derived geometry module", () => {
+    // Every engine's layer sync imports derived-geometry, and the buffer code
+    // brings JSTS with it.
+    assert.equal(
+      findStaticImportPath(
+        "packages/map/src/derived-geometry.ts",
+        "packages/map/src/ellipsoidal-buffer.ts",
+      ),
+      null,
+    );
+  });
+
+  it("loads deck.gl for the LiDAR measure mirror only when both panels are open", () => {
+    // The Measure and LiDAR modules import the mirror, and both are in the
+    // first view, so a value import here puts deck.gl in every first view.
+    const mirror = read("packages/plugins/src/plugins/lidar-measure-mirror.ts");
+    const deckImports = [
+      ...mirror.matchAll(/(?:^|\n)import\s+([^;]*?)\s+from\s+["']@deck\.gl\/[^"']+["']/g),
+    ];
+    assert.ok(deckImports.length > 0);
+    assert.ok(deckImports.every((match) => isTypeOnlyClause(match[1])));
+    assert.doesNotMatch(mirror, /^\s*import\s+["']@deck\.gl\//m);
+    assert.match(mirror, /import\(["']@deck\.gl\/layers["']\)/);
+  });
+
+  it("leaves only the chunks with the Earth Engine SDK unminified", () => {
+    // Our panel module shares the package's name and is in the first view.
+    const panel = "/repo/packages/plugins/src/plugins/maplibre-earth-engine.ts";
+    assert.equal(holdsEarthEngineSdk([panel], ""), false);
+    // main.tsx imports the package's style sheet.
+    const modules = "/repo/node_modules/";
+    assert.equal(
+      holdsEarthEngineSdk([`${modules}maplibre-gl-earth-engine/dist/style.css`], ""),
+      false,
+    );
+    for (const id of [
+      "@google/earthengine/build/browser.js",
+      "maplibre-gl-earth-engine/dist/index.mjs",
+      "maplibre-gl-geoagent/dist/browser-abc.js",
+    ]) {
+      assert.equal(holdsEarthEngineSdk([panel, modules + id], ""), true, id);
+    }
+    const winId = "C:\\repo\\node_modules\\@google\\earthengine\\build\\browser.js";
+    assert.equal(holdsEarthEngineSdk([panel, winId], ""), true);
+    assert.equal(holdsEarthEngineSdk([panel], "Failed to locate function parameters"), true);
   });
 });

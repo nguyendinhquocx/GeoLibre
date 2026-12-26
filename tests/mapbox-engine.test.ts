@@ -4,6 +4,7 @@ import { parseHTML } from "linkedom";
 import type * as mapboxgl from "mapbox-gl";
 import type { Geometry } from "geojson";
 import { DEFAULT_LAYER_STYLE, useAppStore, type MapPreferences } from "@geolibre/core";
+import { loadGeometryBuffer } from "../packages/map/src/derived-geometry";
 import { MapboxEngine, redactMapboxError } from "../packages/map/src/mapbox-engine";
 import { isMapboxSupportedLayer } from "../packages/map/src/mapbox-layers";
 import { geojsonLayer } from "./helpers/layer-fixtures";
@@ -478,6 +479,23 @@ describe("MapboxEngine.syncLayers", () => {
     map.calls.length = 0;
   });
 
+  it("draws buffers once their code is loaded, with no change to the layers", async () => {
+    const { engine, map } = makeEngine();
+    const style = { ...DEFAULT_LAYER_STYLE, geometryGenerator: "buffer" } as const;
+    const geometry: Geometry = { type: "Point", coordinates: [0, 0] };
+    const geojson = {
+      type: "FeatureCollection" as const,
+      features: [{ type: "Feature" as const, properties: {}, geometry }],
+    };
+    engine.syncLayers([geojsonLayer({ style, geojson })]);
+    const buffers = () => map.layers.filter(({ id }) => /-generator-/.test(String(id))).length;
+    assert.equal(buffers(), 0);
+    assert.ok(engine.getRenderStatus().pending.includes("Buffer geometry"));
+    await loadGeometryBuffer();
+    await new Promise(setImmediate);
+    assert.ok(!engine.getRenderStatus().pending.includes("Buffer geometry"));
+    assert.equal(buffers(), 2);
+  });
   it("adds a GeoJSON source and its fill, line and circle layers", () => {
     engine.syncLayers([geojsonLayer()]);
     assert.ok(map.sources.has(SOURCE));
@@ -1316,6 +1334,21 @@ describe("MapboxEngine companion symbology", () => {
     map.setQueried([{ id: 0, layer: { id: mask }, properties: {}, geometry: null }]);
     assert.deepEqual(engine.identifyFeatures([5, 5]), []);
     assert.equal(engine.featureIdAtPoint("layer-a", { x: 0, y: 0 }), null);
+  });
+
+  it("drops the value arrow images of colors a layer no longer has", () => {
+    const { engine, map } = makeEngine();
+    const images = new Set<string>();
+    for (let index = 0; index < 300; index += 1) {
+      images.add(`geolibre-value-arrow-${index.toString(16).padStart(6, "0")}-48-3-32`);
+    }
+    Object.assign(map, {
+      hasImage: (id: string) => images.has(id),
+      listImages: () => [...images],
+      removeImage: (id: string) => images.delete(id),
+    });
+    engine.syncLayers([geojsonLayer()]);
+    assert.equal(images.size, 0);
   });
 });
 

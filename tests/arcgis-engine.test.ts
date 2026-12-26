@@ -9,6 +9,7 @@ import {
   type MapPreferences,
   type StoryChapterLocation,
 } from "@geolibre/core";
+import { loadGeometryBuffer } from "../packages/map/src/derived-geometry";
 import {
   ARCGIS_WORLD_ELEVATION_URL,
   ArcgisEngine,
@@ -1104,6 +1105,30 @@ describe("ArcgisEngine layer sync", () => {
   beforeEach(() => {
     useAppStore.getState().newProject();
   });
+  it("draws buffers once their code is loaded, with no change to the layers", async () => {
+    const { engine, layers, view } = makeEngine();
+    const style = { ...DEFAULT_LAYER_STYLE, geometryGenerator: "buffer" } as const;
+    engine.syncLayers([{ ...SQUARE, style }]);
+    const before = layers.items.length;
+    assert.ok(engine.getRenderStatus().pending.includes("Buffer geometry"));
+    let captured = 0;
+    view.takeScreenshot = async () => {
+      captured = layers.items.length;
+      return { dataUrl: "data:image/png;base64,", data: {} as ImageData };
+    };
+    const capture = engine.captureImage();
+    const doomed = makeEngine();
+    doomed.engine.syncLayers([{ ...SQUARE, style }]);
+    const abortedCapture = doomed.engine.captureImage();
+    doomed.engine.destroy();
+    await assert.rejects(abortedCapture, /destroyed during capture/);
+    await loadGeometryBuffer();
+    await new Promise(setImmediate);
+    assert.ok(!engine.getRenderStatus().pending.includes("Buffer geometry"));
+    assert.equal(layers.items.length, before + 1);
+    await capture;
+    assert.equal(captured, before + 1, "the screenshot has the buffers");
+  });
   it("builds one SDK layer per geometry kind and stacks them in store order", () => {
     const { engine, layers, created } = makeEngine();
     const other = geojsonLayer({
@@ -2018,6 +2043,66 @@ describe("ArcgisEngine 3D scenes", () => {
     // A MapView has no camera to report.
     assert.equal(makeEngine().engine.readCameraAltitude(), null);
     assert.equal(makeEngine().engine.readProjection(), "mercator");
+  });
+
+  it("points arrows with a bearing by the scene's heading, again after each turn", () => {
+    const arrowLayer = (direction: "sides" | "bearing") =>
+      geojsonLayer({
+        id: direction,
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: { speed: 5, to: 90 },
+              geometry: { type: "Point", coordinates: [5, 5] },
+            },
+          ],
+        },
+        style: {
+          ...DEFAULT_LAYER_STYLE,
+          geometryGenerator: "arrow",
+          geometryGeneratorArrowProperty: "speed",
+          geometryGeneratorArrowDirection: direction,
+          geometryGeneratorArrowBearingProperty: "to",
+        },
+      });
+    const variablesOf = (layer: { renderer?: unknown }) =>
+      (layer.renderer as { visualVariables?: Record<string, unknown>[] }).visualVariables;
+    const turnedBy = (heading: number) => [
+      {
+        type: "rotation",
+        rotationType: "geographic",
+        valueExpression: `$feature.gl__bearing - (${heading})`,
+      },
+    ];
+
+    const { engine, created, rawView, fireWatchers } = makeSceneEngine();
+    engine.syncLayers([arrowLayer("bearing"), arrowLayer("sides")]);
+    // Each layer's own points, then its arrows.
+    const [, bearing, , sides] = created.filter((layer) => layer.kind === "geojson");
+    fireWatchers();
+    assert.deepEqual(variablesOf(bearing), turnedBy(30));
+    rawView.camera!.heading = 200.4;
+    fireWatchers();
+    assert.deepEqual(variablesOf(bearing), turnedBy(200));
+    assert.equal(variablesOf(sides), undefined);
+    // Nothing to redraw while the heading holds.
+    const { renderer } = bearing;
+    fireWatchers();
+    assert.equal(bearing.renderer, renderer);
+    // A layer added later starts out by the current heading.
+    engine.syncLayers([{ ...arrowLayer("bearing"), id: "later" }]);
+    assert.deepEqual(variablesOf(created.at(-1)!), turnedBy(200));
+
+    // A flat map turns them with itself.
+    const flat = makeEngine();
+    flat.rawView.rotation = 90;
+    flat.engine.syncLayers([arrowLayer("bearing")]);
+    flat.fireWatchers();
+    assert.deepEqual(variablesOf(flat.created.at(-1)!), [
+      { type: "rotation", rotationType: "geographic", field: "gl__bearing" },
+    ]);
   });
 
   it("reports non-Mercator 2D spatial references via readDisplayWkid", () => {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEFAULT_LAYER_STYLE, type GeoLibreLayer, type LayerStyle } from "@geolibre/core";
+import { loadGeometryBuffer } from "../packages/map/src/derived-geometry";
 import { removeLayerFromMap, syncLayer } from "../packages/map/src/layer-sync";
 import {
   createPMTilesStoreLayer,
@@ -116,6 +117,10 @@ function lineLayer(style: Partial<LayerStyle> = {}): GeoLibreLayer {
     },
   };
 }
+
+// The buffers drawn below are built in the sync itself only once their code is loaded. What a sync
+// does before that is in derived-geometry, headless-layer-sync and map-controller.
+await loadGeometryBuffer();
 
 describe("inverted fill sync", () => {
   it("swaps the fill layer for a mask fill on its own source", () => {
@@ -551,5 +556,53 @@ describe("geometry generator sync", () => {
     assert.ok(!layers.has("layer-poly-generator-fill"));
     assert.ok(!layers.has("layer-poly-generator-line"));
     assert.ok(!sources.has("source-poly-generator"));
+  });
+
+  it("draws arrows from their own points, in place of another generator's shapes", () => {
+    const { map, layers, sources } = makeMap();
+    const arrows = (style: Partial<LayerStyle> = {}): GeoLibreLayer => {
+      const layer = polygonLayer({
+        geometryGenerator: "arrow",
+        geometryGeneratorArrowProperty: "change",
+        minZoom: 3,
+        maxZoom: 12,
+        ...style,
+      });
+      const [square] = layer.geojson!.features;
+      return {
+        ...layer,
+        opacity: 0.5,
+        geojson: {
+          type: "FeatureCollection",
+          features: [12, 0, -4].map((change) => ({ ...square, properties: { change } })),
+        },
+      };
+    };
+    const generated = () => [...layers.keys()].filter((id) => id.includes("-generator-"));
+    syncLayer(map as never, polygonLayer({ geometryGenerator: "buffer" }));
+    assert.deepEqual(generated(), ["layer-poly-generator-fill", "layer-poly-generator-line"]);
+
+    syncLayer(map as never, arrows());
+    assert.deepEqual(generated(), ["layer-poly-generator-arrow"]);
+    const layer = layers.get("layer-poly-generator-arrow") as Record<string, unknown>;
+    assert.equal(layer.type, "symbol");
+    assert.equal(layer.source, "source-poly-generator");
+    assert.deepEqual([layer.minzoom, layer.maxzoom], [3, 12]);
+    assert.deepEqual(layer.paint, { "icon-opacity": 0.5 });
+    // Internal, so a click or the layer control passes over it.
+    assert.deepEqual(layer.metadata, { "geolibre:internal": true });
+
+    // No field chosen: nothing to draw, and nothing left behind.
+    syncLayer(map as never, arrows({ geometryGeneratorArrowProperty: "" }));
+    assert.deepEqual(generated(), []);
+    assert.ok(!sources.has("source-poly-generator"));
+
+    syncLayer(map as never, arrows());
+    syncLayer(map as never, polygonLayer({ geometryGenerator: "centroid" }));
+    assert.deepEqual(generated(), ["layer-poly-generator-circle"]);
+
+    syncLayer(map as never, arrows());
+    removeLayerFromMap(map as never, "poly");
+    assert.deepEqual(generated(), []);
   });
 });

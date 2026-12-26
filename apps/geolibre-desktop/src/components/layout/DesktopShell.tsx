@@ -62,7 +62,6 @@ import { BoundsRestrictionIndicator } from "./BoundsRestrictionIndicator";
 import { OfflineMapIndicator } from "./OfflineMapIndicator";
 import { OffscreenFeatureArrows } from "../map/OffscreenFeatureArrows";
 import { CollaborationStatusBadge } from "./CollaborationStatusBadge";
-import { CollaborateDialog } from "./CollaborateDialog";
 import { CollabFeatureConflictsDialog } from "./CollabFeatureConflictsDialog";
 import { useCollaboration } from "../../hooks/useCollaboration";
 import { MapModeBanner } from "./MapModeBanner";
@@ -77,9 +76,13 @@ import { hasElevationConsent } from "../../lib/elevation-consent";
 import { FloorPickerPanel } from "../floor-picker/FloorPickerPanel";
 import { MapLegendPanel } from "../legend/MapLegendPanel";
 import { OverviewMapPanel } from "./OverviewMapPanel";
-import { RasterSubsetPanel } from "./RasterSubsetPanel";
-import { BasemapExtractPanel } from "./BasemapExtractPanel";
-import { OfflineDataPackagePanel } from "./OfflineDataPackagePanel";
+import {
+  BasemapExtractPanel,
+  CollaborateDialog,
+  LazyDialogMount,
+  OfflineDataPackagePanel,
+  RasterSubsetPanel,
+} from "./toolbar/LazyDialogs";
 import { ensureOfflineDataPackageProtocol } from "../../lib/offline-data-package-protocol";
 import { TerrainSettingsDialog } from "./TerrainSettingsDialog";
 import { LineOfSightPanel } from "./LineOfSightPanel";
@@ -934,24 +937,30 @@ export function DesktopShell({
                     mapReadyGeneration={mapReadyGeneration}
                   />
                   <TerrainSettingsDialog mapControllerRef={mapControllerRef} />
-                  <RasterSubsetPanel
-                    layer={rasterSubsetLayer}
-                    onClose={() => setRasterSubsetLayer(null)}
-                    mapControllerRef={mapControllerRef}
-                    mapReadyGeneration={mapReadyGeneration}
-                  />
-                  <BasemapExtractPanel
-                    open={basemapExtractOpen}
-                    onClose={() => setBasemapExtractOpen(false)}
-                    mapControllerRef={mapControllerRef}
-                    mapReadyGeneration={mapReadyGeneration}
-                  />
-                  <OfflineDataPackagePanel
-                    open={offlineDataPackageOpen}
-                    onClose={() => setOfflineDataPackageOpen(false)}
-                    mapControllerRef={mapControllerRef}
-                    mapReadyGeneration={mapReadyGeneration}
-                  />
+                  <LazyDialogMount open={rasterSubsetLayer !== null}>
+                    <RasterSubsetPanel
+                      layer={rasterSubsetLayer}
+                      onClose={() => setRasterSubsetLayer(null)}
+                      mapControllerRef={mapControllerRef}
+                      mapReadyGeneration={mapReadyGeneration}
+                    />
+                  </LazyDialogMount>
+                  <LazyDialogMount open={basemapExtractOpen}>
+                    <BasemapExtractPanel
+                      open={basemapExtractOpen}
+                      onClose={() => setBasemapExtractOpen(false)}
+                      mapControllerRef={mapControllerRef}
+                      mapReadyGeneration={mapReadyGeneration}
+                    />
+                  </LazyDialogMount>
+                  <LazyDialogMount open={offlineDataPackageOpen}>
+                    <OfflineDataPackagePanel
+                      open={offlineDataPackageOpen}
+                      onClose={() => setOfflineDataPackageOpen(false)}
+                      mapControllerRef={mapControllerRef}
+                      mapReadyGeneration={mapReadyGeneration}
+                    />
+                  </LazyDialogMount>
                   <SilentErrorBoundary label="Empty canvas launcher">
                     <EmptyCanvasLauncher
                       mapControllerRef={mapControllerRef}
@@ -1113,11 +1122,13 @@ export function DesktopShell({
               reopens stays mounted even in toolbar-hidden layouts (#754). */}
             {collaboration.enabled && (
               <>
-                <CollaborateDialog
-                  open={collaborateDialogOpen}
-                  onOpenChange={setCollaborateDialogOpen}
-                  api={collaboration}
-                />
+                <LazyDialogMount open={collaborateDialogOpen}>
+                  <CollaborateDialog
+                    open={collaborateDialogOpen}
+                    onOpenChange={setCollaborateDialogOpen}
+                    api={collaboration}
+                  />
+                </LazyDialogMount>
                 <CollabFeatureConflictsDialog
                   open={collaboration.conflictsDialogOpen ?? false}
                   onOpenChange={(open) => collaboration.setConflictsDialogOpen?.(open)}
