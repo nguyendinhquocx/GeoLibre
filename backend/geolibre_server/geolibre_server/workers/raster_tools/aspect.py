@@ -8,7 +8,7 @@ def main() -> None:
     import numpy as np
     import rasterio
 
-    from geolibre_server.workers.terrain_helpers import terrain_cell_size_m
+    from geolibre_server.workers.terrain_helpers import terrain_gradients, terrain_metres_per_unit
 
     params = json.loads(sys.argv[1])
     input_path = params["input_path"]
@@ -17,14 +17,15 @@ def main() -> None:
 
     with rasterio.open(input_path) as src:
         elev = src.read(1, masked=True).astype("float64")
-        xres, yres = terrain_cell_size_m(src)
+        transform = src.transform
+        metres_per_unit = terrain_metres_per_unit(src, params)
         profile = src.profile.copy()
 
     # Aspect is a direction, so a z_factor would cancel inside arctan2; it is
     # intentionally not applied here (and not exposed as a parameter).
     input_invalid = np.ma.getmaskarray(elev) | ~np.isfinite(np.ma.filled(elev, np.nan))
     elev = np.ma.filled(elev, np.nan)
-    dy, dx = np.gradient(elev, yres, xres)
+    dy, dx = terrain_gradients(elev, transform, metres_per_unit)
     aspect = np.degrees(np.arctan2(dy, -dx))
     aspect = np.where(
         aspect < 0,
@@ -37,6 +38,7 @@ def main() -> None:
     aspect = np.where(input_invalid | flat | np.isnan(aspect), nodata, aspect).astype("float32")
 
     profile.update(dtype="float32", count=1, nodata=nodata, compress="deflate")
+    profile.pop("photometric", None)
     with rasterio.open(output_path, "w", **profile) as dst:
         dst.write(aspect, 1)
     print(f"Wrote aspect to {output_path}")

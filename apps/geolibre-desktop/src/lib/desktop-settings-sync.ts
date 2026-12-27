@@ -171,6 +171,10 @@ export function mergeEditedAiProfile(
     ...baseRest,
     ...(nextProfile.name !== prevProfile.name ? { name: nextProfile.name } : {}),
     ...(nextProfile.modelId !== prevProfile.modelId ? { modelId: nextProfile.modelId } : {}),
+    // Undefined (back to the model default) is dropped when settings are saved.
+    ...(nextProfile.reasoningEffort !== prevProfile.reasoningEffort
+      ? { reasoningEffort: nextProfile.reasoningEffort }
+      : {}),
     fieldValues: mergedFieldValues,
     ...(sortedSecretKeys.length > 0 ? { configuredSecretKeys: sortedSecretKeys } : {}),
   };
@@ -200,6 +204,9 @@ export function mergeEditedS3Connection(
   if (nextConn.profile !== prevConn.profile) merged.profile = nextConn.profile;
   if (nextConn.roleArn !== prevConn.roleArn) merged.roleArn = nextConn.roleArn;
   if (nextConn.externalId !== prevConn.externalId) merged.externalId = nextConn.externalId;
+  if (nextConn.publicUrlBase !== prevConn.publicUrlBase) {
+    merged.publicUrlBase = nextConn.publicUrlBase;
+  }
   if (nextConn.allowAmbientCustomEndpoint !== prevConn.allowAmbientCustomEndpoint) {
     if (nextConn.allowAmbientCustomEndpoint === undefined) {
       delete merged.allowAmbientCustomEndpoint;

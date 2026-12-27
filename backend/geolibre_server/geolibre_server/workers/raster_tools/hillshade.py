@@ -8,7 +8,7 @@ def main() -> None:
     import numpy as np
     import rasterio
 
-    from geolibre_server.workers.terrain_helpers import terrain_cell_size_m
+    from geolibre_server.workers.terrain_helpers import terrain_gradients, terrain_metres_per_unit
 
     params = json.loads(sys.argv[1])
     input_path = params["input_path"]
@@ -21,12 +21,13 @@ def main() -> None:
 
     with rasterio.open(input_path) as src:
         elev = src.read(1, masked=True).astype("float64")
-        xres, yres = terrain_cell_size_m(src)
+        transform = src.transform
+        metres_per_unit = terrain_metres_per_unit(src, params)
         profile = src.profile.copy()
 
     input_invalid = np.ma.getmaskarray(elev) | ~np.isfinite(np.ma.filled(elev, np.nan))
     elev = np.ma.filled(elev, np.nan) * z_factor
-    dy, dx = np.gradient(elev, yres, xres)
+    dy, dx = terrain_gradients(elev, transform, metres_per_unit)
     slope = np.pi / 2.0 - np.arctan(np.sqrt(dx * dx + dy * dy))
     # `az` is the math-convention angle (counter-clockwise from east), so the
     # aspect must use the same convention, as the browser engine's hillshade does.
@@ -44,6 +45,7 @@ def main() -> None:
     # Use an explicit validity mask rather than nodata=0 so valid shadow pixels
     # with illumination 0 remain valid data.
     profile.update(dtype="uint8", count=1, nodata=None, compress="deflate")
+    profile.pop("photometric", None)
     with rasterio.open(output_path, "w", **profile) as dst:
         dst.write(shaded, 1)
         dst.write_mask(np.where(invalid, 0, 255).astype("uint8"))

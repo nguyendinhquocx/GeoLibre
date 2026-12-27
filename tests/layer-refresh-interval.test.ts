@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { afterEach, describe, it } from "node:test";
 import { createElement } from "react";
 import type { FeatureCollection } from "geojson";
@@ -28,13 +29,37 @@ import { needsRebuild } from "../packages/map/src/cesium-layer-rebuild";
 import { mapboxSourceNeedsRebuild } from "../packages/map/src/mapbox-engine";
 import { compileMapboxLayer } from "../packages/map/src/gl-style-compiler";
 import { syncRasterTileLayer } from "../packages/map/src/layer-sync-tiles";
+import { restoreArcGISViewportLayers } from "../packages/plugins/src/plugins/arcgis-layer";
 import {
   ADOPTED_VECTOR_SOURCE_KIND,
   adoptVectorControlLayers,
+  VECTOR_SOURCE_KIND,
   type VectorAdoptionControl,
 } from "../packages/plugins/src/plugins/vector-layer-sync";
+import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 import { act, fireEvent, render, screen, useAppStore, waitFor } from "./helpers/dom";
 import { geojsonLayer } from "./helpers/layer-fixtures";
+
+// The vector control and DuckDB do not run in Node. One stand-in reloads any file, the other finds
+// no rows.
+const standIns: Record<string, string> = {
+  "@geolibre/plugins/maplibre-vector": `
+    export const reloadVectorControlLayer = async () => ({ featureCount: 1 });
+    export const replayVectorControlLayerById = async () => undefined;`,
+  "./sql-workspace": `
+    export const runSqlQuery = async () => ({
+      geojson: { type: "FeatureCollection", features: [] },
+    });`,
+};
+registerHooks({
+  resolve: (specifier, context, nextResolve) =>
+    specifier in standIns
+      ? {
+          url: `data:text/javascript,${encodeURIComponent(standIns[specifier])}`,
+          shortCircuit: true,
+        }
+      : nextResolve(specifier, context),
+});
 
 const originalFetch = globalThis.fetch;
 const originalCoalesceMs = getHistoryCoalesceMs();
@@ -60,6 +85,8 @@ const { restoreLocalFileLayers } =
   await import("../apps/geolibre-desktop/src/lib/restore-local-layers");
 const { restoreRemoteGeoJsonLayers } =
   await import("../apps/geolibre-desktop/src/lib/restore-remote-geojson-layers");
+const { sqlQueryLayerMetadata } = await import("../apps/geolibre-desktop/src/lib/sql-query-layer");
+const { fetchStartupLayerData } = await import("../apps/geolibre-desktop/src/lib/startup-layers");
 const { parseCustomRefreshIntervalMs } =
   await import("../apps/geolibre-desktop/src/components/panels/layer-panel/layer-panel-utils");
 const { useLayerRefresh } =
@@ -1029,6 +1056,164 @@ describe("useLayerRefresh dynamic interval lifecycle and safeguards", () => {
     }
   });
 
+  it("leaves out the first features that an automatic refresh brings to an empty layer", async () => {
+    const intervals = createFakeIntervals();
+    intervals.install();
+    setHistoryCoalesceMs(0);
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests += 1;
+      return Response.json(
+        requests > 2 ? makeCollection("first") : { type: "FeatureCollection", features: [] },
+      );
+    }) as typeof fetch;
+
+    try {
+      const linked = makeDynamicGeoJsonLayer({
+        metadata: {},
+        geojson: undefined,
+        connection: neverSynced(),
+      });
+      useAppStore.getState().loadProject({ ...createEmptyProject(), layers: [linked] });
+      render(createElement(createHost(linked.id).Host));
+      for (const refresh of [1, 2, 3]) {
+        if (refresh > 1) await act(async () => intervals.tickAll());
+        await waitFor(() => {
+          assert.equal(requests, refresh);
+          assert.match(screen.getByTestId("refresh-status").textContent ?? "", /^success/);
+        });
+        const { layers, isDirty } = useAppStore.getState();
+        assert.equal(layers[0]?.geojson?.features.length, refresh > 2 ? 1 : 0);
+        assert.equal(useAppStore.temporal.getState().pastStates.length, 0);
+        assert.equal(isDirty, false);
+      }
+    } finally {
+      intervals.restore();
+    }
+  });
+
+  // Neither refresh takes features away that the history could bring back.
+  for (const [what, patch] of [
+    [
+      "a query layer without rows",
+      {
+        source: { type: "geojson" },
+        metadata: sqlQueryLayerMetadata("SELECT * FROM quakes WHERE magnitude > 6"),
+        geojson: { type: "FeatureCollection", features: [] },
+      },
+    ],
+    [
+      "a file that the vector control holds",
+      {
+        metadata: { sourceKind: VECTOR_SOURCE_KIND, externalNativeLayer: true },
+        geojson: undefined,
+      },
+    ],
+  ] satisfies [string, Partial<GeoLibreLayer>][]) {
+    it(`leaves out automatic refreshes of ${what}`, async () => {
+      setHistoryCoalesceMs(0);
+      const layer = makeDynamicGeoJsonLayer({ ...patch, connection: neverSynced() });
+      useAppStore.getState().loadProject({ ...createEmptyProject(), layers: [layer] });
+      const { Host, api } = createHost(layer.id);
+      render(createElement(Host));
+      await waitFor(() =>
+        assert.match(screen.getByTestId("refresh-status").textContent ?? "", /^success/),
+      );
+      assert.ok(useAppStore.getState().layers[0]?.connection?.lastSyncedAt);
+      assert.equal(useAppStore.temporal.getState().pastStates.length, 0);
+      assert.equal(useAppStore.getState().isDirty, false);
+
+      // Refresh in the layer's menu stays a step.
+      await act(() => api().handleRefreshLayer(useAppStore.getState().layers[0]!));
+      assert.equal(useAppStore.temporal.getState().pastStates.length, 1);
+      assert.equal(useAppStore.getState().isDirty, true);
+    });
+  }
+
+  // Without a MapLibre map, such as on the globe engine, the layer holds the complete download.
+  for (const [byHand, viewportLoading] of [
+    [false, true],
+    [true, true],
+    [false, false],
+    [true, false],
+  ]) {
+    it(`${byHand ? "records" : "leaves out"} the first features of an ArcGIS layer that ${byHand ? "the user" : "the app"} loads ${viewportLoading ? "by viewport" : "as a whole"}`, async () => {
+      const intervals = createFakeIntervals();
+      intervals.install();
+      // One step for writes that follow each other. The quiet ones after a refresh end it.
+      setHistoryCoalesceMs(60_000);
+      let found: FeatureCollection["features"] = [];
+      let requests = 0;
+      globalThis.fetch = (async (input) => {
+        if (!String(input).includes("/query?")) {
+          return Response.json({ advancedQueryCapabilities: { supportsPagination: true } });
+        }
+        requests += 1;
+        return Response.json({ type: "FeatureCollection", features: found });
+      }) as typeof fetch;
+      const map = {
+        getBounds: () => ({
+          getWest: () => 9,
+          getSouth: () => 44,
+          getEast: () => 11,
+          getNorth: () => 46,
+        }),
+        getZoom: () => 14,
+        isMoving: () => false,
+        on() {},
+        off() {},
+      };
+      const shows = (count: number, steps: number) => {
+        const { layers, isDirty } = useAppStore.getState();
+        assert.equal(layers[0]?.geojson?.features.length, count);
+        assert.equal(useAppStore.temporal.getState().pastStates.length, steps);
+        assert.equal(isDirty, byHand && requests > opened);
+      };
+      let opened = Infinity;
+
+      try {
+        const layer = makeDynamicGeoJsonLayer({
+          source: {
+            type: "geojson",
+            url: "https://example.test/FeatureServer/0/query?where=1%3D1",
+            arcgisQueryUrl: "https://example.test/FeatureServer/0/query",
+          },
+          metadata: { sourceKind: "arcgis-feature-query", viewportLoading },
+          geojson: undefined,
+          connection: { ...neverSynced(), lastSyncedAt: new Date().toISOString() },
+        });
+        useAppStore.getState().loadProject({ ...createEmptyProject(), layers: [layer] });
+        const { Host, api } = createHost(layer.id);
+        render(createElement(Host));
+        // The loader writes the features in view itself. For a layer from the startup file, the
+        // app asks it to.
+        await act(async () => {
+          restoreArcGISViewportLayers({ getMap: () => map } as unknown as GeoLibreAppAPI);
+          await fetchStartupLayerData(new Set([layer.id]));
+        });
+        shows(0, 0);
+        opened = requests;
+        for (const count of [0, 1]) {
+          if (count) found = makeCollection("first").features;
+          const before = requests;
+          await act(async () => {
+            if (byHand) await api().handleRefreshLayer(useAppStore.getState().layers[0]!);
+            else intervals.tickAll();
+          });
+          await waitFor(() => {
+            assert.ok(requests > before);
+            assert.match(screen.getByTestId("refresh-status").textContent ?? "", /^success/);
+          });
+          shows(count, byHand ? count + 1 : 0);
+        }
+        act(() => undo());
+        shows(byHand ? 0 : 1, byHand ? 1 : 0);
+      } finally {
+        intervals.restore();
+      }
+    });
+  }
+
   // Both the project and the refresh load a linked file.
   for (const order of [
     ["project", "refresh"],
@@ -1076,27 +1261,45 @@ describe("useLayerRefresh dynamic interval lifecycle and safeguards", () => {
     });
   }
 
+  // Two refreshes fail and the third works. The step is due when the old features go.
   for (const [onFailure, steps] of [
-    ["keep-last", 0],
-    ["clear", 1],
+    ["keep-last", [0, 0, 1]],
+    ["clear", [1, 1, 1]],
   ] as const) {
-    it(`records ${steps ? "an" : "no"} undo step if the refresh on opening fails with "${onFailure}"`, async () => {
+    it(`records one undo step for an outage with "${onFailure}"`, async () => {
       const intervals = createFakeIntervals();
       intervals.install();
       setHistoryCoalesceMs(0);
-      globalThis.fetch = (async () => new Response("", { status: 503 })) as typeof fetch;
-      const currentLayer = () => useAppStore.getState().layers[0]!;
+      let requests = 0;
+      globalThis.fetch = (async () => {
+        requests += 1;
+        return requests > 2
+          ? Response.json(makeCollection("back"))
+          : new Response("", { status: 503 });
+      }) as typeof fetch;
 
       try {
         // Saved with its features.
         const linked = makeDynamicGeoJsonLayer({ connection: neverSynced(onFailure) });
         useAppStore.getState().loadProject({ ...createEmptyProject(), layers: [linked] });
         render(createElement(createHost(linked.id).Host));
-        await waitFor(() => assert.ok(currentLayer().connection?.lastError));
-        assert.equal(useAppStore.temporal.getState().pastStates.length, steps);
-        assert.equal(useAppStore.getState().isDirty, steps > 0);
+        const label = () =>
+          useAppStore.getState().layers[0]?.geojson?.features[0]?.properties?.label;
+        for (const refresh of [1, 2, 3]) {
+          if (refresh > 1) await act(async () => intervals.tickAll());
+          await waitFor(() => {
+            assert.equal(requests, refresh);
+            assert.match(
+              screen.getByTestId("refresh-status").textContent ?? "",
+              refresh > 2 ? /^success/ : /^error/,
+            );
+          });
+          assert.equal(useAppStore.temporal.getState().pastStates.length, steps[refresh - 1]);
+          assert.equal(useAppStore.getState().isDirty, steps[refresh - 1] > 0);
+        }
+        assert.equal(label(), "back");
         act(() => undo());
-        assert.equal(currentLayer().geojson?.features[0]?.properties?.label, "initial");
+        assert.equal(label(), "initial");
       } finally {
         intervals.restore();
       }

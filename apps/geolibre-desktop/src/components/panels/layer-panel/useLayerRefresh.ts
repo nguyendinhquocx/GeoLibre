@@ -3,8 +3,8 @@ import { useTranslation } from "react-i18next";
 import {
   createLayerSliceSelector,
   extractDerivationDependencies,
+  getLayerFeatureCount,
   hasDisallowedAutomaticSqlAccess,
-  hasLayerVectorData,
   isFetchedGeoJson,
   nextSourceReloadRevision,
   normalizeSourceReloadRevision,
@@ -338,7 +338,10 @@ export function useLayerRefresh({ isCollapsed }: UseLayerRefreshOptions) {
         replaceFetched = false,
       ) => {
         const write = () => updateLayer(layer.id, patch);
-        if (userAsked || (patch.geojson && hasLayerVectorData(before))) write();
+        // An ArcGIS layer has already written its features itself, as a step if they are one.
+        const isWritten = patch.geojson !== undefined && patch.geojson === before.geojson;
+        const replacesFeatures = patch.geojson && getLayerFeatureCount(before) > 0;
+        if (!isWritten && (userAsked || replacesFeatures)) write();
         else runQuietly(write, replaceFetched ? { replaceFetched: true } : undefined);
       };
       const snapshotSqlSources = (
@@ -496,7 +499,7 @@ export function useLayerRefresh({ isCollapsed }: UseLayerRefreshOptions) {
           }
           if (!canCommitRefreshResult(latest)) return;
 
-          updateLayer(layer.id, {
+          writeResult(latest, {
             geojson,
             ...setLayerConnectionResult(latest, {
               syncedAt: new Date().toISOString(),
@@ -668,7 +671,7 @@ export function useLayerRefresh({ isCollapsed }: UseLayerRefreshOptions) {
           // clobber synced values, but drop any cached attribute-table `geojson`
           // snapshot on a tiles-mode layer so open tables reload fresh rows.
           const featureCount = typeof info.featureCount === "number" ? info.featureCount : null;
-          updateLayer(layer.id, {
+          writeResult(latest, {
             ...setLayerConnectionResult(latest, {
               syncedAt: new Date().toISOString(),
               error: null,
@@ -695,6 +698,7 @@ export function useLayerRefresh({ isCollapsed }: UseLayerRefreshOptions) {
           featureCount,
           metadata: refreshedMetadata,
         } = await refreshGeoJsonLayer(layer, {
+          automatic: !userAsked,
           signal: abortController.signal,
           canCommit: () => {
             const live = getCurrentRequestLayer();
