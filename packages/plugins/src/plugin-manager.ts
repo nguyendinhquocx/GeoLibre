@@ -20,7 +20,11 @@ import { unregisterFileHandlersByOwner } from "./file-handler-registry";
 import { releasePluginDeckLayers } from "./plugin-deck-layer-release";
 import { unregisterFloatingPanelsByOwner } from "./floating-panel-registry";
 import { unregisterMenuContributionsByOwner } from "./menu-contribution-registry";
-import { unregisterRightPanelsByOwner } from "./right-panel-registry";
+import {
+  addRightPanelToRail,
+  getExpandedRightPanelOwner,
+  unregisterRightPanelsByOwner,
+} from "./right-panel-registry";
 import { unregisterToolbarMenusByOwner } from "./toolbar-menu-registry";
 import type { MapRendererKind, ProjectPluginState } from "@geolibre/core";
 import type { IControl } from "maplibre-gl";
@@ -227,6 +231,13 @@ export class PluginManager {
   private lastActivationErrors = new Map<string, unknown>();
   private activationGenerations = new Map<string, number>();
   private activationResults = new Map<string, Promise<boolean>>();
+  /**
+   * What the last restore wants on if a pending activation fails: the plugin of
+   * the same exclusive group that the project lists. An empty list means that it
+   * lists none, so nothing comes up. Without an entry, no restore has named this
+   * activation, so the plugins that it displaced come back.
+   */
+  private readonly restoredFallbacks = new WeakMap<Promise<boolean>, string[]>();
   private activating = new Set<string>();
   private version = 0;
   private lazyPlugins = new Map<string, ReturnType<typeof createLazyPlugin>>();
@@ -817,8 +828,10 @@ export class PluginManager {
     this.lastActivationErrors.delete(id);
     this.notifyBeforeActivate(id);
     const displaced = this.deactivateExclusiveSiblings(id, plugin, app);
+    let result: Promise<boolean> | null = null;
     const restoreDisplaced = () => {
-      for (const displacedId of displaced) {
+      const fallback = result ? this.restoredFallbacks.get(result) : undefined;
+      for (const displacedId of fallback ?? displaced) {
         try {
           void this.activate(displacedId, app);
         } catch (restoreError) {
@@ -863,7 +876,7 @@ export class PluginManager {
     this.deferredActive.delete(id);
     this.active.add(id);
     this.notify();
-    const result = this.watchAsyncActivation(id, activated, app, generation, restoreDisplaced);
+    result = this.watchAsyncActivation(id, activated, app, generation, restoreDisplaced);
     if (!result) return true;
     this.trackActivationResult(id, result);
     return result;
@@ -1145,11 +1158,31 @@ export class PluginManager {
   restoreProjectState(
     state: ProjectPluginState | null,
     app: GeoLibreAppAPI,
-    options: { resetMissingSettings?: boolean; mapReplaced?: boolean } = {},
+    options: {
+      resetMissingSettings?: boolean;
+      mapReplaced?: boolean;
+      /**
+       * This project was already restored onto this map, and only the map style
+       * was reloaded (a basemap change). Active plugins stay on, where they are,
+       * and are given their live state again, which some need to redraw what the
+       * style dropped: `state` can be older, or have nothing for them.
+       */
+      styleReloaded?: boolean;
+      /**
+       * Plugins switched on or off in this project since `state` was saved.
+       * Each stays as it is now, whatever `state` says, except one that was
+       * still loading when the map was replaced or changed its engine under it.
+       */
+      keepChoices?: readonly string[];
+    } = {},
   ): void {
     const restorePass = ++this.restorePass;
     const renderer = app.getMapRenderer?.() ?? "maplibre";
     const pendingSessions = new Set<string>();
+    const choices = options.keepChoices ?? [];
+    const switchedOff = new Set(choices.filter((id) => !this.active.has(id)));
+    const switchedOn = choices.filter((id) => this.active.has(id));
+    const mounted = new Set(switchedOn.filter((id) => !this.activationResults.has(id)));
     // A new map took down every live control with the old one, so reactivate
     // from scratch. A swap and back (MapLibre to Mapbox to MapLibre) before
     // the middle map restored lands on the same renderer kind, so the kind
@@ -1197,6 +1230,9 @@ export class PluginManager {
       ...(state?.activePluginIds ??
         Array.from(this.defaultActive).filter((id) => !this.disabled.has(id))),
       ...pendingSessions,
+      // Last, so the newest choice wins its exclusive group. Asked again here,
+      // because the swap above drops a choice that was still loading.
+      ...switchedOn.filter((id) => mounted.has(id) || this.activationResults.has(id)),
     ];
     const targetActive = new Set<string>();
     const exclusiveTargets = new Map<string, string>();
@@ -1211,6 +1247,7 @@ export class PluginManager {
         }
         continue;
       }
+      if (switchedOff.has(id)) continue;
       if (!this.supportsEngine(id, app)) {
         this.deferredActive.add(id);
         continue;
@@ -1247,8 +1284,22 @@ export class PluginManager {
       const group = plugin.exclusiveGroup;
       const previous = group ? exclusiveTargets.get(group) : undefined;
       if (previous) targetActive.delete(previous);
+      const pending = this.activationResults.get(id);
+      if (pending && previous !== id) {
+        this.restoredFallbacks.set(pending, previous ? [previous] : []);
+      }
       if (group) exclusiveTargets.set(group, id);
       targetActive.add(id);
+    }
+    if (options.styleReloaded) {
+      // A plugin can be on without the store listing it yet, such as one that
+      // another plugin activated.
+      for (const id of this.active) {
+        const group = this.plugins.get(id)?.exclusiveGroup;
+        const stored = group ? exclusiveTargets.get(group) : undefined;
+        if (stored) targetActive.delete(stored);
+        targetActive.add(id);
+      }
     }
     let changed = false;
 
@@ -1277,6 +1328,12 @@ export class PluginManager {
     const collapseRestoredRightPanel = (panelId: string): void => {
       app.collapseRightPanel?.(panelId);
     };
+    // The panel of a plugin the user just chose stays open: a restored one waits
+    // in the rail instead of taking its place.
+    const chosenPanelIsOpen = (): boolean => {
+      const owner = getExpandedRightPanelOwner();
+      return owner !== null && switchedOn.includes(owner);
+    };
     // A plugin that persists its own collapsed state is exempt: the saved
     // project already says whether its panel should be open, and collapsing it
     // here would both override that and (since collapse() mutates the control)
@@ -1291,6 +1348,7 @@ export class PluginManager {
               assistantTools,
               onControlAdded: collapseRestoredPanel,
               onRightPanelOpened: collapseRestoredRightPanel,
+              keepRightPanelInRail: chosenPanelIsOpen,
             },
             restorePass,
           );
@@ -1328,8 +1386,11 @@ export class PluginManager {
       // One scoped app per plugin so any menu it (re)registers from
       // setMapControlPosition/applyProjectState is owner-tagged correctly.
       const scopedApp = scopeForRestore(id);
+      const keepLive = Boolean(options.styleReloaded) && this.active.has(id);
       const defaultPosition = this.defaultMapControlPositions.get(id);
-      const targetPosition = state?.mapControlPositions[id] ?? defaultPosition;
+      const targetPosition = keepLive
+        ? undefined
+        : (state?.mapControlPositions[id] ?? defaultPosition);
       if (targetPosition && plugin.setMapControlPosition) {
         try {
           const currentPosition = plugin.getMapControlPosition?.();
@@ -1346,18 +1407,22 @@ export class PluginManager {
       // project resets can opt into clearing cached state for every plugin,
       // and a plugin whose state is project data (not a preference) opts into
       // being cleared by any load that does not carry it.
+      // A style reload hands every live plugin its state, stored or not: a line
+      // drawn since the last save has to be drawn again on the new style too.
       const hasSetting =
         Boolean(state?.settings) && Object.prototype.hasOwnProperty.call(state?.settings, id);
       if (
         plugin.applyProjectState &&
-        (hasSetting || options.resetMissingSettings || plugin.clearsStateOnProjectLoad)
+        (keepLive || hasSetting || options.resetMissingSettings || plugin.clearsStateOnProjectLoad)
       ) {
         try {
-          const updated = plugin.applyProjectState(
-            scopedApp,
-            hasSetting ? state?.settings[id] : undefined,
-          );
-          if (updated !== false) changed = true;
+          const stored = hasSetting ? state?.settings[id] : undefined;
+          const next = keepLive ? plugin.getProjectState?.() : stored;
+          // Nothing to give back to a live plugin: `undefined` would clear it.
+          if (!keepLive || next !== undefined) {
+            const updated = plugin.applyProjectState(scopedApp, next);
+            if (updated !== false) changed = true;
+          }
         } catch (error) {
           console.warn(`[GeoLibre] Plugin '${id}' threw while restoring project state.`, error);
         }
@@ -1463,6 +1528,8 @@ interface ScopeAppOptions {
   onControlAdded?: (control: IControl) => void;
   /** Called when a plugin opens a native right panel during project restore. */
   onRightPanelOpened?: (panelId: string) => void;
+  /** Whether a panel the plugin opens now goes to the rail behind the open one. */
+  keepRightPanelInRail?: () => boolean;
   /**
    * Expose assistant tool registration. Only activation scopes set this: a
    * tool lives for exactly one activation, and the manager only tears down
@@ -1495,6 +1562,7 @@ function scopeAppToPlugin(
   const {
     onControlAdded,
     onRightPanelOpened,
+    keepRightPanelInRail,
     assistantTools = false,
     canAddControl,
     pluginName,
@@ -1806,6 +1874,7 @@ function scopeAppToPlugin(
   if (onRightPanelOpened && app.openRightPanel) {
     const openRightPanel = app.openRightPanel;
     scoped.openRightPanel = (panelId) => {
+      if (keepRightPanelInRail?.()) return addRightPanelToRail(panelId);
       const opened = openRightPanel(panelId);
       if (opened) onRightPanelOpened(panelId);
       return opened;

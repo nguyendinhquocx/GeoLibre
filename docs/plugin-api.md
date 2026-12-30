@@ -739,6 +739,8 @@ Map control plugins can optionally expose `getMapControlPosition()` and `setMapC
 
 Plugins with serializable runtime settings can expose `getProjectState()` and `applyProjectState()` so GeoLibre can save and restore those settings in the project file. A wrapper should use these hooks to adapt upstream control APIs such as `getState()` without requiring every upstream package to implement a GeoLibre-specific interface.
 
+`applyProjectState()` is also called when only the map style was reloaded, such as after a basemap change. An active plugin then gets back what its own `getProjectState()` returns, not what the project last stored, so it can redraw the sources and layers the new style dropped. It is not called when `getProjectState()` returns `undefined`. Applying the state a plugin already has should therefore be safe to repeat.
+
 Plugins that render with deck.gl should call `app.getDeckGL()` (returns a promise) to obtain GeoLibre's own deck.gl modules — `core`, `layers`, `aggregationLayers`, `geoLayers`, `meshLayers`, and `mapbox` (a `mapbox.MapboxOverlay` you create yourself must use `interleaved: false`; for interleaved rendering use `app.setDeckLayers`, below). Render on the host's single deck.gl instance rather than bundling a second copy: deck.gl and luma.gl throw on a version mismatch and share global singletons, so a bundled copy fails to render. Call it with optional chaining (`app.getDeckGL?.()`) since a host variant may not ship deck.gl.
 
 To draw deck.gl layers in the map's depth buffer alongside Google 3D Tiles, COG rasters and GeoLibre's own Deck.gl layers, hand them to the host's shared interleaved overlay with `app.setDeckLayers(layers)`:
@@ -2919,4 +2921,10 @@ Declare `runtime` (`"iframe"` or `"worker"`) and a `permissions` object in
   verifiable and upgrade silently only when the manifest introduces no
   unreviewed `assistant` or `activeByDefault` declarations and matches any
   pinned plugin ID; otherwise the bundle is held back as `"changed"` for
-  explicit reload approval.
+  explicit reload approval. A registry install that pins an announced `v1`
+  hash, for a URL with no `v2` pin, is the exception: its first load in the
+  same page session accepts an `assistant` declaration, which that hash does
+  not cover, when the hash and the plugin ID match. `activeByDefault: true`,
+  `runtime` and `permissions` are still checked. The acceptance is not stored:
+  if a plugin with an `assistant` declaration could not be loaded before a
+  restart, it is held back until the user uninstalls it and installs it again.

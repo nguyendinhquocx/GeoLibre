@@ -113,7 +113,7 @@ method after a bump.
 
 ### `maplibre-gl`
 
-MapLibre is pinned to an exact version (6.23.0, style spec 27.6.0, both also
+MapLibre is pinned to an exact version (6.23.1, style spec 27.7.0, both also
 in the root `overrides`). Dependabot does not move the overrides, so a bump PR
 that leaves them behind nests a second `maplibre-gl` and fails the build with
 `... is not assignable to parameter of type 'IControl'`; move all of them
@@ -1081,6 +1081,16 @@ wrong rasters; nothing errors. `tests/upstream-contracts.test.ts` checks the
 installed `cog-tiler.js` for the constant. When it fails, update the copy and
 re-check that a raster just over the new ceiling still stays blank zoomed out.
 
+### `@fontsource-variable/vazirmatn` (`apps/geolibre-desktop/package.json`)
+
+The Persian `@font-face` in `apps/geolibre-desktop/src/index.css` names the
+package's arabic font file and copies its `unicode-range`, because the package
+has no CSS entry point for a single subset. If the range moves and the copy does
+not, the browser asks the font for characters it lacks, or skips it for ones it
+has. After a bump, copy the arabic range from the package's `wght.css` again.
+`tests/upstream-contracts.test.ts` compares the two and checks that the file is
+still published.
+
 ### EPSG axis order (`packages/map/src/epsg-north-first.ts`)
 
 `resolveEpsgProjection` reports `northFirst` (a northing or a latitude first)
@@ -1910,6 +1920,14 @@ range. The lockfile still lists the package's own declared dependency (`fflate:
 nested `node_modules/.../<pkg>` entries from `package-lock.json` (and from
 `node_modules`), then run `npm install` again so it resolves them fresh. Confirm
 with `npm ls <pkg>` before you commit.
+
+CI installs with the npm that ships with Node 22 (npm 10), which rejects some
+overrides that npm 12 accepts, such as one nested two levels deep. After changing
+`overrides`, also run `npx npm@10 ci --ignore-scripts --dry-run`.
+
+The `htmlparser2` → `domutils` override keeps the tests' HTML parser, `linkedom`,
+off `domutils` 3, which has published advisories and no patched 3.x release. Drop
+it once `linkedom` depends on an `htmlparser2` that asks for `domutils` 4 itself.
 
 If no other package already installs a copy that satisfies the override, npm
 does not fetch one. It leaves the package out of the tree and `npm audit`
