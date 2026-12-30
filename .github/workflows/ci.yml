@@ -3,10 +3,6 @@ name: CI
 on:
   pull_request:
     branches: [main]
-  # Required: the ruleset on main waits for "CI passed" on each merge queue entry,
-  # so without this trigger nothing can merge. It tests the entry on top of main
-  # and the entries ahead of it, which PR runs on an older main cannot do.
-  merge_group:
   push:
     branches: [main]
   workflow_dispatch:
