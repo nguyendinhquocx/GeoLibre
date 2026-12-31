@@ -1035,10 +1035,20 @@ export class PluginManager {
     return true;
   }
 
+  /**
+   * Hands the address's parameters to the plugins that own them, once per context.
+   *
+   * @param params - The address's query parameters.
+   * @param app - The host API.
+   * @param contextKey - Identifies the context; defaults to the parameters.
+   * @param onlyPluginId - Dispatch to this plugin alone, for one that was
+   *   registered after the others handled the context.
+   */
   async handleUrlParameters(
     params: URLSearchParams,
     app: GeoLibreAppAPI,
     contextKey?: string,
+    onlyPluginId?: string,
   ): Promise<void> {
     // An empty serialization means no parameters. params.size would be more
     // direct but is unavailable in older webviews (pre-Safari 17 WKWebView).
@@ -1070,6 +1080,7 @@ export class PluginManager {
 
     try {
       for (const [id, plugin] of this.plugins) {
+        if (onlyPluginId !== undefined && id !== onlyPluginId) continue;
         if (this.disabled.has(id) || !plugin.handleUrlParameters || !this.supportsEngine(id, app)) {
           continue;
         }
@@ -1142,12 +1153,22 @@ export class PluginManager {
     position: GeoLibreMapControlPosition,
   ): void {
     const plugin = this.plugins.get(id);
-    if (
-      this.disabled.has(id) ||
-      !plugin?.setMapControlPosition ||
-      !this.supportsEngine(id, app) ||
-      !this.isApiCompatible(id, app)
-    ) {
+    if (plugin && !this.disabled.has(id) && !this.supportsEngine(id, app)) {
+      // Kept with the state of the plugins this renderer cannot show, which
+      // getProjectState saves again.
+      const state = this.deferredState ?? {
+        manifestUrls: [],
+        activePluginIds: [],
+        mapControlPositions: {},
+        settings: {},
+      };
+      this.deferredState = {
+        ...state,
+        mapControlPositions: { ...state.mapControlPositions, [id]: position },
+      };
+      return;
+    }
+    if (this.disabled.has(id) || !plugin?.setMapControlPosition || !this.isApiCompatible(id, app)) {
       return;
     }
     const updated = plugin.setMapControlPosition(this.scopeAppToPlugin(app, id), position);
@@ -1187,7 +1208,7 @@ export class PluginManager {
     // from scratch. A swap and back (MapLibre to Mapbox to MapLibre) before
     // the middle map restored lands on the same renderer kind, so the kind
     // alone cannot tell; the caller says when the map itself was replaced.
-    if (this.renderer !== null && (renderer !== this.renderer || options.mapReplaced)) {
+    if (options.mapReplaced || (this.renderer !== null && renderer !== this.renderer)) {
       for (const id of Array.from(this.active)) {
         const restartPendingSession =
           Boolean(this.plugins.get(id)?.sessionScoped) &&
@@ -1325,14 +1346,22 @@ export class PluginManager {
         setTimeout(() => collapsible.collapse?.(), 0);
       }, 0);
     };
-    const collapseRestoredRightPanel = (panelId: string): void => {
-      app.collapseRightPanel?.(panelId);
+    // A restored plugin can keep the app it was restored with and open its panel
+    // later from its own map button. Its code may load for a while, so the timing
+    // alone cannot tell that apart from a plugin opening itself. Only a panel
+    // opened during a click (not the one that opened the project) is the user's.
+    const currentEvent = () => (globalThis as { event?: Event }).event;
+    const restoreEvent = currentEvent();
+    const openedByClick = (): boolean => {
+      const event = currentEvent();
+      return event?.type === "click" && event !== restoreEvent;
     };
     // The panel of a plugin the user just chose stays open: a restored one waits
     // in the rail instead of taking its place.
+    const chosen = new Set(switchedOn);
     const chosenPanelIsOpen = (): boolean => {
       const owner = getExpandedRightPanelOwner();
-      return owner !== null && switchedOn.includes(owner);
+      return owner !== null && chosen.has(owner);
     };
     // A plugin that persists its own collapsed state is exempt: the saved
     // project already says whether its panel should be open, and collapsing it
@@ -1347,8 +1376,11 @@ export class PluginManager {
             {
               assistantTools,
               onControlAdded: collapseRestoredPanel,
-              onRightPanelOpened: collapseRestoredRightPanel,
-              keepRightPanelInRail: chosenPanelIsOpen,
+              onRightPanelOpened: (panelId) => {
+                if (openedByClick()) chosen.add(id);
+                else app.collapseRightPanel?.(panelId);
+              },
+              keepRightPanelInRail: () => !openedByClick() && chosenPanelIsOpen(),
             },
             restorePass,
           );
@@ -1420,7 +1452,9 @@ export class PluginManager {
           const next = keepLive ? plugin.getProjectState?.() : stored;
           // Nothing to give back to a live plugin: `undefined` would clear it.
           if (!keepLive || next !== undefined) {
-            const updated = plugin.applyProjectState(scopedApp, next);
+            const updated = keepLive
+              ? plugin.applyProjectState(scopedApp, next, { styleReloaded: true })
+              : plugin.applyProjectState(scopedApp, next);
             if (updated !== false) changed = true;
           }
         } catch (error) {

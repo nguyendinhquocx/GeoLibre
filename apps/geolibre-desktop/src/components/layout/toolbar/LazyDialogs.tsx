@@ -151,6 +151,11 @@ export const ManagePluginsDialog = lazy(() =>
     import("../ManagePluginsDialog").then((m) => m.ManagePluginsDialog),
   ),
 );
+export const MapLegendPanel = lazy(() =>
+  loadLazyDialog("MapLegendPanel", () =>
+    import("../../legend/MapLegendPanel").then((m) => m.MapLegendPanel),
+  ),
+);
 export const NavigationPanel = lazy(() =>
   loadLazyDialog("NavigationPanel", () =>
     import("../../navigation/NavigationPanel").then((m) => m.NavigationPanel),
@@ -174,6 +179,11 @@ export const OfflineDataPackagePanel = lazy(() =>
 export const PerFeatureExportDialog = lazy(() =>
   loadLazyDialog("PerFeatureExportDialog", () =>
     import("../PerFeatureExportDialog").then((m) => m.PerFeatureExportDialog),
+  ),
+);
+export const PixelTimeSeriesControl = lazy(() =>
+  loadLazyDialog("PixelTimeSeriesControl", () =>
+    import("../PixelTimeSeriesControl").then((m) => m.PixelTimeSeriesControl),
   ),
 );
 export const PrintLayoutDialog = lazy(() =>

@@ -257,6 +257,12 @@ describe("first-view feature import graph", () => {
       wrapper: "LazyDialogMount",
     },
     {
+      implementation: "legend/MapLegendPanel.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "MapLegendPanel",
+      wrapper: "LazyDialogMount",
+    },
+    {
       implementation: "layout/NetcdfCubeWindow.tsx",
       host: "layout/DesktopShell.tsx",
       component: "NetcdfCubeWindow",
@@ -272,6 +278,12 @@ describe("first-view feature import graph", () => {
       implementation: "layout/ProjectHistoryDialog.tsx",
       host: "layout/desktop-shell/DesktopShellDialogs.tsx",
       component: "ProjectHistoryDialog",
+      wrapper: "LazyDialogMount",
+    },
+    {
+      implementation: "layout/PixelTimeSeriesControl.tsx",
+      host: "layout/DesktopShell.tsx",
+      component: "PixelTimeSeriesControl",
       wrapper: "LazyDialogMount",
     },
     {

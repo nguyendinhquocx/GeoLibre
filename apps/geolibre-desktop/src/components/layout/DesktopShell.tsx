@@ -66,7 +66,6 @@ import { CollabFeatureConflictsDialog } from "./CollabFeatureConflictsDialog";
 import { useCollaboration } from "../../hooks/useCollaboration";
 import { MapModeBanner } from "./MapModeBanner";
 import { QuickAnalysisBanner } from "./QuickAnalysisBanner";
-import { PixelTimeSeriesControl } from "./PixelTimeSeriesControl";
 import { NetcdfSampleMarkers } from "./NetcdfSampleMarkers";
 import { NetcdfCubeSetupDialog } from "./NetcdfCubeSetupDialog";
 import { NetcdfProfileWindow } from "./NetcdfProfileWindow";
@@ -80,7 +79,6 @@ import { hasElevationConsent } from "../../lib/elevation-consent";
 import { useLineOfSightTool } from "../../lib/line-of-sight-store";
 import { getNetcdfCubeState, subscribeNetcdfCube } from "../../lib/netcdf-cube-store";
 import { FloorPickerPanel } from "../floor-picker/FloorPickerPanel";
-import { MapLegendPanel } from "../legend/MapLegendPanel";
 import { OverviewMapPanel } from "./OverviewMapPanel";
 import {
   AlongTrackProfileWindow,
@@ -89,9 +87,11 @@ import {
   CollaborateDialog,
   LazyDialogMount,
   LineOfSightPanel,
+  MapLegendPanel,
   NavigationPanel,
   NetcdfCubeWindow,
   OfflineDataPackagePanel,
+  PixelTimeSeriesControl,
   RasterSubsetPanel,
   StreamingLayers,
 } from "./toolbar/LazyDialogs";
@@ -123,6 +123,7 @@ import { EmptyCanvasLauncher } from "./EmptyCanvasLauncher";
 import { FloatingActionDock } from "./FloatingActionDock";
 import { DesktopShellDialogs } from "./desktop-shell/DesktopShellDialogs";
 import { serviceUrlParameter } from "../../lib/data-url";
+import { isPixelTimeSeriesLayer } from "../../lib/pixel-time-series-layer";
 import { isStreamingLayer } from "../../lib/streaming-layer";
 import { chromeToggle } from "../../lib/layout-params";
 import { projectUrlFromLocation } from "../../lib/project-url";
@@ -255,7 +256,9 @@ export function DesktopShell({
   }, []);
   const projectGeneration = useAppStore((s) => s.projectGeneration);
   const layerCount = useAppStore((s) => s.layers.length);
+  const legendPanelVisible = useAppStore((s) => s.legend.panelVisible === true);
   const hasStreamingLayers = useAppStore((s) => s.layers.some(isStreamingLayer));
+  const hasPixelTimeSeriesLayers = useAppStore((s) => s.layers.some(isPixelTimeSeriesLayer));
   // Register the Browser as a movable/dockable right panel; its body is portaled
   // into a dedicated content host (below) that the dock slots adopt.
   useRegisterBrowserPanel();
@@ -885,10 +888,12 @@ export function DesktopShell({
                   <LazyDialogMount open={hasStreamingLayers}>
                     <StreamingLayers />
                   </LazyDialogMount>
-                  <PixelTimeSeriesControl
-                    mapControllerRef={mapControllerRef}
-                    mapReadyGeneration={mapReadyGeneration}
-                  />
+                  <LazyDialogMount open={hasPixelTimeSeriesLayers}>
+                    <PixelTimeSeriesControl
+                      mapControllerRef={mapControllerRef}
+                      mapReadyGeneration={mapReadyGeneration}
+                    />
+                  </LazyDialogMount>
                   <NetcdfSampleMarkers
                     mapControllerRef={mapControllerRef}
                     mapReadyGeneration={mapReadyGeneration}
@@ -924,10 +929,12 @@ export function DesktopShell({
                       mapControllerRef={mapControllerRef}
                     />
                   </SilentErrorBoundary>
-                  <MapLegendPanel
-                    mapControllerRef={mapControllerRef}
-                    mapReadyGeneration={mapReadyGeneration}
-                  />
+                  <LazyDialogMount open={legendPanelVisible}>
+                    <MapLegendPanel
+                      mapControllerRef={mapControllerRef}
+                      mapReadyGeneration={mapReadyGeneration}
+                    />
+                  </LazyDialogMount>
                   <SilentErrorBoundary label="Overview map">
                     <OverviewMapPanel
                       mapControllerRef={mapControllerRef}
