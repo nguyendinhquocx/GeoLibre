@@ -7,6 +7,7 @@ import {
   type VectorStyleStop,
   isStrokeDashPattern,
   mergeCategorizedStops,
+  decodeXmlEntities,
 } from "@geolibre/core";
 import { XMLParser } from "fast-xml-parser";
 import { OGC_SCALE_DENOMINATOR_AT_ZOOM_0 } from "./scale-denominator";
@@ -88,41 +89,6 @@ function toArray(value: unknown): unknown[] {
 
 function isNode(value: unknown): value is XmlNode {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Decode the five predefined XML entities and numeric character references. The
- * parser runs with `processEntities: false` (so a hostile DOCTYPE cannot trigger
- * entity-expansion), which also turns off decoding of the predefined entities;
- * this restores it for text content so a field/label/name written by the
- * exporter's `xmlEscape` (e.g. `A &amp; B`) round-trips back to `A & B`.
- */
-function decodeXmlEntities(value: string): string {
-  return value.replace(/&(#(?:[0-9]+|[xX][0-9a-fA-F]+)|amp|lt|gt|quot|apos);/g, (match, body) => {
-    switch (body) {
-      case "amp":
-        return "&";
-      case "lt":
-        return "<";
-      case "gt":
-        return ">";
-      case "quot":
-        return '"';
-      case "apos":
-        return "'";
-      default: {
-        const code =
-          body[1] === "x" || body[1] === "X"
-            ? Number.parseInt(body.slice(2), 16)
-            : Number.parseInt(body.slice(1), 10);
-        // fromCodePoint throws on out-of-range values, so validate the code
-        // point (untrusted input) and keep the raw text otherwise.
-        return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
-          ? String.fromCodePoint(code)
-          : match;
-      }
-    }
-  });
 }
 
 /** The text content of an element (string leaf, or an object's `#text`). */
@@ -828,6 +794,14 @@ function renderRuleColor(paint: RulePaint): string | undefined {
   return paint.fillColor ?? paint.strokeColor;
 }
 
+/** A shape marker's Size sets markerSize, not a circle radius (see applyPaint). */
+function ruleCircleRadius(paint: RulePaint, base: RulePaint): number | undefined {
+  if (paint.pointSize === undefined || paint.pointSize === base.pointSize) return undefined;
+  const name = paint.hasPointMark ? paint.wellKnownName : undefined;
+  if (name && name !== "circle" && WELL_KNOWN_NAME_TO_SHAPE[name]) return undefined;
+  return paint.pointSize / 2;
+}
+
 /** Classify the render rules and write the renderer fields onto the patch. */
 function classifyRenderRules(
   renderRules: RenderRule[],
@@ -1000,15 +974,7 @@ function classifyRenderRules(
       paint.fillOpacity !== undefined && paint.fillOpacity !== basePaint.fillOpacity
         ? paint.fillOpacity
         : undefined;
-    // Size is a circle radius only for a plain circle mark (mirrors applyPaint,
-    // where a shape marker's Size is the marker size instead).
-    const markName = paint.hasPointMark ? paint.wellKnownName : undefined;
-    const isShapeMarker =
-      !!markName && markName !== "circle" && !!WELL_KNOWN_NAME_TO_SHAPE[markName];
-    const circleRadius =
-      !isShapeMarker && paint.pointSize !== undefined && paint.pointSize !== basePaint.pointSize
-        ? paint.pointSize / 2
-        : undefined;
+    const circleRadius = ruleCircleRadius(paint, basePaint);
     vectorRules.push({
       id: `sld-rule-${index}`,
       // The exporter writes each rule's label as its Title; recover it so the
@@ -1044,6 +1010,7 @@ function classifyRenderRules(
     elsePaint?.fillOpacity !== undefined && elsePaint.fillOpacity !== basePaint.fillOpacity
       ? elsePaint.fillOpacity
       : undefined;
+  const elseCircleRadius = elsePaint && ruleCircleRadius(elsePaint, basePaint);
   vectorRules.push({
     id: "sld-rule-else",
     label: elseRule ? (readTitle(elseRule.node) ?? "") : "",
@@ -1057,6 +1024,7 @@ function classifyRenderRules(
     ...(elseStrokeColor !== undefined ? { strokeColor: elseStrokeColor } : {}),
     ...(elseStrokeWidth !== undefined ? { strokeWidth: elseStrokeWidth } : {}),
     ...(elseFillOpacity !== undefined ? { fillOpacity: elseFillOpacity } : {}),
+    ...(elseCircleRadius !== undefined ? { circleRadius: elseCircleRadius } : {}),
   });
   patch.vectorStyleMode = "rule-based";
   patch.vectorRules = vectorRules;
